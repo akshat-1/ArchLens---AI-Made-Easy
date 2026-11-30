@@ -1,0 +1,18 @@
+# MiniDiT demo configuration
+model:
+  img_size: 16
+  patch_size: 4
+  in_channels: 3
+  hidden_size: 32
+  depth: 4
+  num_heads: 4
+  mlp_ratio: 4.0
+  num_classes: 10
+
+train:
+  lr: 3.0e-4
+  weight_decay: 0.05
+  warmup_steps: 50
+  total_steps: 1000
+  batch_size: 32
+  grad_clip: 1.0

@@ -1,0 +1,694 @@
+"""Builds the static module-instance tree from ``__init__`` declarations.
+
+Handles direct layer assignments, nested custom modules (with constructor-argument binding),
+``nn.Sequential`` / ``nn.ModuleList`` / ``nn.ModuleDict`` (literal, comprehension and
+append-loop forms), ``nn.Parameter`` attributes and plain-list module containers.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+from typing import Any
+
+from archlens.analyzers.tier1_ast.catalog import TORCH_LAYERS, LayerInfo, torch_layer
+from archlens.analyzers.tier1_ast.indexer import ClassInfo, PyModule, RepoIndex
+from archlens.analyzers.tier1_ast.values import (
+    UNKNOWN,
+    ConfigLoader,
+    DataclassInst,
+    Evaluator,
+    V,
+    mapping_items,
+)
+from archlens.ir.schema import SourceLoc
+
+MAX_DEPTH = 24
+MAX_UNROLL = 64
+
+
+@dataclass
+class ChildSpec:
+    """A module-producing expression plus the env it must be evaluated in."""
+
+    expr: ast.expr
+    env: dict[str, V]
+    repeat: int = 1
+    name: str | None = None  # explicit name (ModuleDict / OrderedDict)
+
+
+@dataclass
+class Inst:
+    id: str
+    attr: str
+    label: str
+    op_type: str
+    kind: str  # module | container | op | param ...
+    class_ref: str | None
+    parent: Inst | None
+    repeat_count: int = 1
+    editability: str = "params_only"
+    source_init: SourceLoc | None = None
+    params: dict[str, V] = field(default_factory=dict)
+    children: dict[str, Inst] = field(default_factory=dict)
+    cls: ClassInfo | None = None
+    layer: LayerInfo | None = None
+    container: str | None = None  # Sequential | ModuleList | ModuleDict | list | dict
+    collapsed: bool = False  # repeated child collapsed to instance "0"
+    unregistered: bool = False  # plain python list/dict container
+    self_env: dict[str, V] = field(default_factory=dict)
+    param_attrs: dict[str, tuple[SourceLoc, str]] = field(default_factory=dict)
+    param_counts: dict[str, int | None] = field(default_factory=dict)
+    opaque: bool = False  # unknown / external module
+    has_super_init: bool = True
+
+    def child_id(self, name: str) -> str:
+        return f"{self.id}.{name}" if self.id else name
+
+    def walk(self):
+        yield self
+        for c in self.children.values():
+            yield from c.walk()
+
+
+class TreeBuilder:
+    def __init__(self, index: RepoIndex, configs: ConfigLoader):
+        self.index = index
+        self.configs = configs
+        self._stack: list[str] = []
+
+    # --------------------------------------------------------------- public
+    def build_root(self, ci: ClassInfo, call_args: list[V], call_kwargs: dict[str, V]) -> Inst:
+        root = Inst(
+            id="",
+            attr="",
+            label=ci.name,
+            op_type=ci.name,
+            kind="module",
+            class_ref=ci.key,
+            parent=None,
+            cls=ci,
+            source_init=SourceLoc(file=ci.module.rel, line=ci.node.lineno, col=ci.node.col_offset),
+        )
+        self._build_custom(root, ci, call_args, call_kwargs)
+        return root
+
+    # ---------------------------------------------------------- custom modules
+    def bind_init(
+        self, ci: ClassInfo, call_args: list[V], call_kwargs: dict[str, V]
+    ) -> tuple[dict[str, V], ClassInfo | None, ast.FunctionDef | None]:
+        found = self.index.mro_method(ci, "__init__")
+        if found is None:
+            return {}, None, None
+        owner, fn = found
+        env: dict[str, V] = {}
+        ev = Evaluator(self.index, owner.module, {}, self.configs)
+        a = fn.args
+        positional = [p.arg for p in a.posonlyargs + a.args][1:]  # drop self
+        defaults = a.defaults
+        offset = len(positional) - len(defaults)
+        for i, name in enumerate(positional):
+            if i >= offset:
+                d = defaults[i - offset]
+                dv = ev.eval(d)
+                env[name] = V(dv.value, "default_arg" if dv.prov == "literal" else dv.prov, dv.ref, dv.expr, dv.config_key)
+            else:
+                env[name] = V(expr=name)
+            ann = (a.posonlyargs + a.args)[i + 1].annotation
+            if ann is not None and not env[name].known:
+                dc = self.index.class_for(self.index.qualname(owner.module, ann))
+                if dc is not None and dc.is_dataclass:
+                    env[name] = V(ev.make_dataclass(dc, None), "dataclass", f"{dc.module.rel}:{dc.node.lineno}")
+                elif dc is not None and not dc.is_module:
+                    obj = ev.make_object(dc, None)
+                    if obj is not None:
+                        env[name] = V(obj, "default_arg", f"{dc.module.rel}:{dc.node.lineno}")
+        for kwarg, d in zip(a.kwonlyargs, a.kw_defaults, strict=False):
+            if d is not None:
+                dv = ev.eval(d)
+                env[kwarg.arg] = V(dv.value, "default_arg" if dv.prov == "literal" else dv.prov, dv.ref, dv.expr, dv.config_key)
+            else:
+                env[kwarg.arg] = V(expr=kwarg.arg)
+        extra_kwargs: dict[str, V] = {}
+        for i, v in enumerate(call_args):
+            if i < len(positional):
+                env[positional[i]] = v
+        for k, v in call_kwargs.items():
+            if k in env or k in positional:
+                env[k] = v
+            else:
+                extra_kwargs[k] = v
+        if a.kwarg is not None:
+            from archlens.analyzers.tier1_ast.values import DictV
+
+            env[a.kwarg.arg] = V(DictV(extra_kwargs), "expression")
+        return env, owner, fn
+
+    def _build_custom(
+        self, inst: Inst, ci: ClassInfo, call_args: list[V], call_kwargs: dict[str, V]
+    ) -> None:
+        if ci.key in self._stack or len(self._stack) > MAX_DEPTH:
+            inst.opaque = True
+            return
+        self._stack.append(ci.key)
+        try:
+            env, owner, fn = self.bind_init(ci, call_args, call_kwargs)
+            inst.params = {k: v for k, v in env.items() if not isinstance(v.value, DataclassInst)}
+            for k, v in env.items():
+                if isinstance(v.value, DataclassInst):
+                    for fk, fv in v.value.fields.items():
+                        inst.params[f"{k}.{fk}"] = fv
+            if fn is None or owner is None:
+                return
+            inst.has_super_init = _has_super_init(fn)
+            saved_locals = getattr(self, "_local_modules", {})
+            self._local_modules = {}  # scope `layer = nn.X(...)` bindings to this __init__
+            ex = _InitExec(self, inst, owner.module, env)
+            ex.run(fn.body)
+            self._local_modules = saved_locals
+            # Inherited parent __init__ via super().__init__(...) in a local base class.
+            for parent_call in ex.super_calls:
+                base = next(
+                    (self.index.classes[b] for b in owner.base_refs if b in self.index.classes),
+                    None,
+                )
+                if base is not None and base.is_module:
+                    pargs = [ex.ev.eval(x) for x in parent_call.args]
+                    pkw = {kw.arg: ex.ev.eval(kw.value) for kw in parent_call.keywords if kw.arg}
+                    penv, powner, pfn = self.bind_init(base, pargs, pkw)
+                    if pfn is not None and powner is not None:
+                        _InitExec(self, inst, powner.module, penv).run(pfn.body)
+        finally:
+            self._stack.pop()
+
+    # ------------------------------------------------------------- children
+    def make_child(
+        self, parent: Inst, name: str, expr: ast.expr, env: dict[str, V], mod: PyModule, repeat: int = 1
+    ) -> Inst | None:
+        ev = Evaluator(self.index, mod, env, self.configs, parent.self_env)
+        loc = SourceLoc(file=mod.rel, line=expr.lineno, col=expr.col_offset)
+        rep = parent.repeat_count * max(1, repeat)
+        if isinstance(expr, ast.Call):
+            q = self.index.qualname(mod, expr.func)
+            info = torch_layer(q)
+            if info is not None and info.container:
+                cont = Inst(
+                    id=parent.child_id(name), attr=name, label=q.rsplit(".", 1)[-1], op_type="Container",
+                    kind="container", class_ref=q, parent=parent, repeat_count=rep,
+                    editability="editable", source_init=loc, container=q.rsplit(".", 1)[-1],
+                )
+                self._fill_container(cont, expr, env, mod)
+                return cont
+            if info is not None:
+                leaf = Inst(
+                    id=parent.child_id(name), attr=name, label=q.rsplit(".", 1)[-1], op_type=info.op_type,
+                    kind="module", class_ref=q, parent=parent, repeat_count=rep,
+                    editability="managed" if mod.in_managed_region(expr.lineno) else "editable",
+                    source_init=loc, layer=info,
+                )
+                leaf.params = bind_layer_params(info, expr, ev)
+                if info.op_type == "TransformerStack":
+                    self._expand_transformer_stack(leaf, expr, env, mod)
+                return leaf
+            ci = self.index.class_for(q)
+            if ci is not None and ci.is_module:
+                child = Inst(
+                    id=parent.child_id(name), attr=name, label=ci.name, op_type=ci.name, kind="module",
+                    class_ref=ci.key, parent=parent, repeat_count=rep, source_init=loc, cls=ci,
+                    editability="managed" if mod.in_managed_region(expr.lineno) else "editable",
+                )
+                cargs = []
+                ckw: dict[str, V] = {}
+                for a in expr.args:
+                    if isinstance(a, ast.Starred):
+                        continue
+                    cargs.append(ev.eval(a))
+                for kw in expr.keywords:
+                    if kw.arg:
+                        ckw[kw.arg] = ev.eval(kw.value)
+                    else:
+                        ckw.update(dict(mapping_items(ev.eval(kw.value))))
+                self._build_custom(child, ci, cargs, ckw)
+                return child
+            if ci is not None:
+                return None  # a local non-module class (e.g. a config object)
+            if q and q.rsplit(".", 1)[-1][:1].isupper():
+                # External / unknown module class (e.g. timm Mlp): opaque node.
+                label = q.rsplit(".", 1)[-1]
+                if label[:1].isupper():
+                    return Inst(
+                        id=parent.child_id(name), attr=name, label=label, op_type="External",
+                        kind="module", class_ref=q, parent=parent, repeat_count=rep,
+                        source_init=loc, opaque=True,
+                        params={kw.arg: ev.eval(kw.value) for kw in expr.keywords if kw.arg},
+                    )
+            # A factory function returning a module: inline its return expression.
+            fn = self.index.function_for(q)
+            if fn is not None:
+                fmod, fdef = fn
+                ret = next((s.value for s in ast.walk(fdef) if isinstance(s, ast.Return) and s.value), None)
+                if ret is not None and isinstance(ret, ast.Call):
+                    fenv = _bind_function(ev, fdef, expr, Evaluator(self.index, fmod, {}, self.configs))
+                    return self.make_child(parent, name, ret, fenv, fmod, repeat)
+        return None
+
+    def _expand_transformer_stack(self, leaf: Inst, call: ast.Call, env: dict[str, V], mod: PyModule) -> None:
+        """nn.TransformerEncoder(layer, num_layers=N[, norm]) -> layers.0 (xN) [+ norm]."""
+        layer_expr = call.args[0] if call.args else next(
+            (k.value for k in call.keywords if k.arg in ("encoder_layer", "decoder_layer")), None
+        )
+        local_modules: dict[str, tuple[ast.expr, dict[str, V]]] = getattr(self, "_local_modules", {})
+        if isinstance(layer_expr, ast.Name) and layer_expr.id in local_modules:
+            layer_expr, layer_env = local_modules[layer_expr.id]
+        else:
+            layer_env = env
+        n = leaf.params.get("num_layers")
+        count = n.value if n is not None and n.known and isinstance(n.value, int) else 1
+        if isinstance(layer_expr, ast.Call):
+            cont = Inst(
+                id=leaf.child_id("layers"), attr="layers", label="ModuleList", op_type="Container",
+                kind="container", class_ref="torch.nn.ModuleList", parent=leaf,
+                repeat_count=leaf.repeat_count, editability="params_only", source_init=leaf.source_init,
+                container="ModuleList",
+            )
+            child = self.make_child(cont, "0", layer_expr, layer_env, mod, max(1, count))
+            if child is not None:
+                child.collapsed = count > 1
+                cont.children["0"] = child
+                leaf.children["layers"] = cont
+        norm = next((k.value for k in call.keywords if k.arg == "norm"), call.args[2] if len(call.args) > 2 else None)
+        if isinstance(norm, ast.Call):
+            nchild = self.make_child(leaf, "norm", norm, env, mod)
+            if nchild is not None:
+                leaf.children["norm"] = nchild
+        leaf.editability = "params_only"
+
+    def _fill_container(self, cont: Inst, call: ast.Call, env: dict[str, V], mod: PyModule) -> None:
+        specs: list[ChildSpec] = []
+        for a in call.args:
+            specs.extend(self.expand_module_seq(a, env, mod, cont))
+        for kw in call.keywords:
+            if kw.arg == "modules":
+                specs.extend(self.expand_module_seq(kw.value, env, mod, cont))
+        self.add_specs(cont, specs, mod)
+
+    def add_specs(self, cont: Inst, specs: list[ChildSpec], mod: PyModule) -> None:
+        idx = len(cont.children)
+        for spec in specs:
+            name = spec.name if spec.name is not None else str(idx)
+            child = self.make_child(cont, name, spec.expr, spec.env, mod, spec.repeat)
+            if child is not None:
+                if spec.repeat > 1:
+                    child.collapsed = True
+                cont.children[name] = child
+            idx += spec.repeat if spec.name is None else 1
+
+    def expand_module_seq(
+        self, expr: ast.expr, env: dict[str, V], mod: PyModule, owner: Inst, list_vars: dict[str, list[ChildSpec]] | None = None
+    ) -> list[ChildSpec]:
+        """Expand an expression denoting a sequence of modules into ChildSpecs."""
+        ev = Evaluator(self.index, mod, env, self.configs, owner.self_env)
+        if isinstance(expr, ast.Starred):
+            return self.expand_module_seq(expr.value, env, mod, owner, list_vars)
+        if isinstance(expr, ast.List | ast.Tuple):
+            out: list[ChildSpec] = []
+            for e in expr.elts:
+                out.extend(self.expand_module_seq(e, env, mod, owner, list_vars))
+            return out
+        if isinstance(expr, ast.Dict):
+            out = []
+            for k, v in zip(expr.keys, expr.values, strict=False):
+                kv = ev.eval(k) if k is not None else V()
+                if kv.known:
+                    out.append(ChildSpec(v, dict(env), 1, str(kv.value)))
+            return out
+        if isinstance(expr, ast.ListComp | ast.GeneratorExp) and len(expr.generators) == 1:
+            gen = expr.generators[0]
+            count, values = _range_values(gen.iter, ev)
+            if count is None:
+                return [ChildSpec(expr.elt, dict(env), 1)]
+            loop_names = _target_names(gen.target)
+            uses_loop_var = any(
+                isinstance(n, ast.Name) and n.id in loop_names for n in ast.walk(expr.elt)
+            )
+            if uses_loop_var and count <= MAX_UNROLL:
+                out = []
+                for v in values:
+                    e2 = dict(env)
+                    for ln in loop_names:
+                        e2[ln] = V(v, "expression")
+                    out.append(ChildSpec(expr.elt, e2, 1))
+                return out
+            e2 = dict(env)
+            for ln in loop_names:
+                e2[ln] = V(values[0] if values else 0, "expression")
+            return [ChildSpec(expr.elt, e2, max(1, count))]
+        if isinstance(expr, ast.Call):
+            q = self.index.qualname(mod, expr.func)
+            if q in ("collections.OrderedDict", "OrderedDict") and expr.args:
+                arg = expr.args[0]
+                if isinstance(arg, ast.List | ast.Tuple):
+                    out = []
+                    for e in arg.elts:
+                        if isinstance(e, ast.Tuple) and len(e.elts) == 2:
+                            kv = ev.eval(e.elts[0])
+                            if kv.known:
+                                out.append(ChildSpec(e.elts[1], dict(env), 1, str(kv.value)))
+                    return out
+                return self.expand_module_seq(arg, env, mod, owner, list_vars)
+            if isinstance(expr.func, ast.Name) and expr.func.id in ("list", "tuple") and expr.args:
+                return self.expand_module_seq(expr.args[0], env, mod, owner, list_vars)
+            return [ChildSpec(expr, dict(env), 1)]
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return self.expand_module_seq(expr.left, env, mod, owner, list_vars) + self.expand_module_seq(
+                expr.right, env, mod, owner, list_vars
+            )
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+            # [Block()] * n  -> NOTE: shares one instance in torch; still show repeated.
+            n = ev.eval(expr.right)
+            inner = self.expand_module_seq(expr.left, env, mod, owner, list_vars)
+            if n.known and isinstance(n.value, int) and len(inner) == 1:
+                inner[0].repeat = max(1, n.value)
+            return inner
+        if isinstance(expr, ast.Name):
+            lv = list_vars if list_vars is not None else getattr(self, "_list_vars", {})
+            if expr.id in lv:
+                return list(lv[expr.id])
+        return []
+
+
+class _InitExec:
+    """Executes an ``__init__`` body statically, declaring children on ``inst``."""
+
+    def __init__(self, tb: TreeBuilder, inst: Inst, mod: PyModule, env: dict[str, V]):
+        self.tb = tb
+        self.inst = inst
+        self.mod = mod
+        self.env = env
+        self.ev = Evaluator(tb.index, mod, env, tb.configs, inst.self_env)
+        self.list_vars: dict[str, list[ChildSpec]] = {}
+        self.super_calls: list[ast.Call] = []
+        self.loop_stack: list[tuple[list[str], int, list[Any]]] = []
+
+    def run(self, body: list[ast.stmt]) -> None:
+        for stmt in body:
+            self.stmt(stmt)
+
+    def _loop_repeat(self) -> int:
+        r = 1
+        for _, count, _ in self.loop_stack:
+            r *= max(1, count)
+        return r
+
+    def stmt(self, s: ast.stmt) -> None:
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
+            self.call_stmt(s.value)
+        elif isinstance(s, ast.Assign):
+            for t in s.targets:
+                self.assign(t, s.value)
+        elif isinstance(s, ast.AnnAssign) and s.value is not None:
+            self.assign(s.target, s.value)
+        elif isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name):
+            if s.target.id in self.list_vars and isinstance(s.op, ast.Add):
+                self.list_vars[s.target.id].extend(self._seq(s.value))
+            else:
+                cur = self.env.get(s.target.id, V())
+                rhs = self.ev.eval(s.value)
+                if cur.known and rhs.known:
+                    try:
+                        import operator as _op
+
+                        fn = {ast.Add: _op.add, ast.Mult: _op.mul, ast.Sub: _op.sub}.get(type(s.op))
+                        if fn:
+                            self.env[s.target.id] = V(fn(cur.value, rhs.value), "expression")
+                    except Exception:
+                        pass
+        elif isinstance(s, ast.If):
+            t = self.ev.eval(s.test)
+            if t.known:
+                self.run(s.body if t.value else s.orelse)
+            else:
+                self.run(s.body)
+                self.run(s.orelse)
+        elif isinstance(s, ast.For):
+            count, values = _range_values(s.iter, self.ev)
+            names = _target_names(s.target)
+            if count is None:
+                count, values = 1, [UNKNOWN]
+            uses_loop_var = any(
+                isinstance(n, ast.Name) and n.id in names for st in s.body for n in ast.walk(st)
+                if isinstance(st, ast.Expr | ast.Assign)
+                and _mentions_module_call(st)
+            )
+            if uses_loop_var and count <= MAX_UNROLL:
+                for v in values:
+                    for n in names:
+                        self.env[n] = V(v, "expression")
+                    self.loop_stack.append((names, 1, [v]))
+                    self.run(s.body)
+                    self.loop_stack.pop()
+            else:
+                for n in names:
+                    self.env[n] = V(values[0] if values else UNKNOWN, "expression")
+                self.loop_stack.append((names, count, values))
+                self.run(s.body)
+                self.loop_stack.pop()
+        elif isinstance(s, ast.With | ast.Try):
+            self.run(s.body)
+
+    def call_stmt(self, call: ast.Call) -> None:
+        f = call.func
+        if isinstance(f, ast.Attribute) and f.attr == "__init__":
+            if isinstance(f.value, ast.Call) and isinstance(f.value.func, ast.Name) and f.value.func.id == "super":
+                self.super_calls.append(call)
+            return
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
+            lv = f.value.id
+            if lv in self.list_vars and f.attr == "append" and call.args:
+                self.list_vars[lv].extend(
+                    ChildSpec(sp.expr, sp.env, sp.repeat * self._loop_repeat(), sp.name)
+                    for sp in self._seq_item(call.args[0])
+                )
+                return
+            if lv in self.list_vars and f.attr == "extend" and call.args:
+                self.list_vars[lv].extend(self._seq(call.args[0]))
+                return
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Attribute):
+            # self.blocks.append(Block(...))
+            owner = f.value
+            if isinstance(owner.value, ast.Name) and owner.value.id == "self" and owner.attr in self.inst.children:
+                cont = self.inst.children[owner.attr]
+                if f.attr in ("append", "extend") and call.args and cont.kind == "container":
+                    specs = self._seq_item(call.args[0]) if f.attr == "append" else self._seq(call.args[0])
+                    specs = [ChildSpec(sp.expr, sp.env, sp.repeat * self._loop_repeat(), sp.name) for sp in specs]
+                    self.tb.add_specs(cont, specs, self.mod)
+        if isinstance(f, ast.Attribute) and f.attr in ("add_module", "register_module") and len(call.args) >= 2:
+            if isinstance(f.value, ast.Name) and f.value.id == "self":
+                nm = self.ev.eval(call.args[0])
+                if nm.known:
+                    self.declare(str(nm.value), call.args[1], call)
+        if isinstance(f, ast.Attribute) and f.attr == "register_buffer" and call.args:
+            nm = self.ev.eval(call.args[0])
+            if nm.known:
+                self.inst.param_attrs[str(nm.value)] = (
+                    SourceLoc(file=self.mod.rel, line=call.lineno, col=call.col_offset), "Buffer"
+                )
+
+    def _seq_item(self, e: ast.expr) -> list[ChildSpec]:
+        return [ChildSpec(e, dict(self.env), 1)]
+
+    def _seq(self, e: ast.expr) -> list[ChildSpec]:
+        return self.tb.expand_module_seq(e, dict(self.env), self.mod, self.inst, self.list_vars)
+
+    def assign(self, target: ast.expr, value: ast.expr) -> None:
+        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+            self.declare(target.attr, value, target)
+            return
+        if isinstance(target, ast.Name):
+            if isinstance(value, ast.List | ast.ListComp) and _seq_mentions_call(value):
+                self.list_vars[target.id] = self._seq(value)
+                return
+            if isinstance(value, ast.List) and not value.elts:
+                self.list_vars[target.id] = []
+                self.env[target.id] = V([], "literal")
+                return
+            if isinstance(value, ast.Call) and _spec_is_module(self.tb, ChildSpec(value, {}), self.mod):
+                lm = getattr(self.tb, "_local_modules", {})
+                lm[target.id] = (value, dict(self.env))
+                self.tb._local_modules = lm  # type: ignore[attr-defined]
+            self.env[target.id] = self.ev.eval(value)
+            return
+        if isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple) and len(target.elts) == len(value.elts):
+            for t, v in zip(target.elts, value.elts, strict=False):
+                self.assign(t, v)
+
+    def declare(self, attr: str, value: ast.expr, at: ast.AST) -> None:
+        loc = SourceLoc(file=self.mod.rel, line=at.lineno, col=at.col_offset)
+        # nn.Parameter / buffers
+        if isinstance(value, ast.Call):
+            q = self.tb.index.qualname(self.mod, value.func)
+            if q in ("torch.nn.Parameter", "torch.nn.parameter.Parameter"):
+                self.inst.param_attrs[attr] = (loc, "Parameter")
+                self.inst.param_counts[attr] = _tensor_numel(self, value.args[0] if value.args else None)
+                return
+        # Containers referencing previously built list vars
+        if isinstance(value, ast.Call):
+            q = self.tb.index.qualname(self.mod, value.func)
+            info = torch_layer(q)
+            if info is not None and info.container:
+                cont = Inst(
+                    id=self.inst.child_id(attr), attr=attr, label=q.rsplit(".", 1)[-1],
+                    op_type="Container", kind="container", class_ref=q, parent=self.inst,
+                    repeat_count=self.inst.repeat_count, editability="editable", source_init=loc,
+                    container=q.rsplit(".", 1)[-1],
+                )
+                specs: list[ChildSpec] = []
+                for a in value.args:
+                    specs.extend(self._seq(a))
+                for kw in value.keywords:
+                    if kw.arg == "modules":
+                        specs.extend(self._seq(kw.value))
+                self.tb.add_specs(cont, specs, self.mod)
+                self.inst.children[attr] = cont
+                return
+            child = self.tb.make_child(self.inst, attr, value, dict(self.env), self.mod)
+            if child is not None:
+                self.inst.children[attr] = child
+                return
+        # Plain python list/dict of modules (unregistered!)
+        if isinstance(value, ast.List | ast.ListComp | ast.Dict | ast.DictComp | ast.Name):
+            specs = self._seq(value) if not isinstance(value, ast.DictComp) else []
+            specs = [sp for sp in specs if _spec_is_module(self.tb, sp, self.mod)]
+            if specs:
+                kind = "dict" if isinstance(value, ast.Dict | ast.DictComp) else "list"
+                cont = Inst(
+                    id=self.inst.child_id(attr), attr=attr, label=f"{kind} (unregistered)",
+                    op_type="Container", kind="container", class_ref=None, parent=self.inst,
+                    repeat_count=self.inst.repeat_count, editability="params_only", source_init=loc,
+                    container=kind, unregistered=True,
+                )
+                self.tb.add_specs(cont, specs, self.mod)
+                self.inst.children[attr] = cont
+                return
+        # Non-module attribute: remember its value for forward().
+        self.inst.self_env[attr] = self.ev.eval(value)
+
+
+def _spec_is_module(tb: TreeBuilder, sp: ChildSpec, mod: PyModule) -> bool:
+    if not isinstance(sp.expr, ast.Call):
+        return False
+    q = tb.index.qualname(mod, sp.expr.func)
+    if torch_layer(q) is not None:
+        return True
+    ci = tb.index.class_for(q)
+    return ci is not None and ci.is_module
+
+
+def _seq_mentions_call(node: ast.expr) -> bool:
+    return any(isinstance(n, ast.Call) for n in ast.walk(node))
+
+
+def _mentions_module_call(st: ast.stmt) -> bool:
+    return any(isinstance(n, ast.Call) for n in ast.walk(st))
+
+
+def _target_names(t: ast.expr) -> list[str]:
+    if isinstance(t, ast.Name):
+        return [t.id]
+    if isinstance(t, ast.Tuple | ast.List):
+        return [n for e in t.elts for n in _target_names(e)]
+    return []
+
+
+def _range_values(it: ast.expr, ev: Evaluator) -> tuple[int | None, list[Any]]:
+    """Return (count, values) for range(...)/enumerate/zip/literal-list iterables."""
+    if isinstance(it, ast.Call) and isinstance(it.func, ast.Name):
+        if it.func.id == "range":
+            vals = [ev.eval(a) for a in it.args]
+            if vals and all(v.known and isinstance(v.value, int) for v in vals):
+                r = range(*[v.value for v in vals])
+                return len(r), list(r)
+            return None, []
+        if it.func.id == "enumerate" and it.args:
+            c, vals = _range_values(it.args[0], ev)
+            return c, [(i, v) for i, v in enumerate(vals)]
+        if it.func.id == "zip" and it.args:
+            parts = [_range_values(a, ev) for a in it.args]
+            if all(c is not None for c, _ in parts):
+                n = min(c for c, _ in parts)  # type: ignore[type-var]
+                return n, list(zip(*[v for _, v in parts], strict=False))[:n]
+            return None, []
+    v = ev.eval(it)
+    if v.known and isinstance(v.value, list | tuple):
+        return len(v.value), list(v.value)
+    return None, []
+
+
+def _bind_function(caller: Evaluator, fdef: ast.FunctionDef, call: ast.Call, fev: Evaluator) -> dict[str, V]:
+    env: dict[str, V] = {}
+    a = fdef.args
+    names = [p.arg for p in a.posonlyargs + a.args]
+    offset = len(names) - len(a.defaults)
+    for i, n in enumerate(names):
+        env[n] = fev.eval(a.defaults[i - offset]) if i >= offset else V(expr=n)
+    for i, arg in enumerate(call.args):
+        if i < len(names) and not isinstance(arg, ast.Starred):
+            env[names[i]] = caller.eval(arg)
+    for kw in call.keywords:
+        if kw.arg:
+            env[kw.arg] = caller.eval(kw.value)
+    return env
+
+
+def bind_layer_params(info: LayerInfo, call: ast.Call, ev: Evaluator) -> dict[str, V]:
+    params: dict[str, V] = {}
+    for i, a in enumerate(call.args):
+        if isinstance(a, ast.Starred):
+            break
+        name = info.params[i] if i < len(info.params) else f"arg{i}"
+        params[name] = ev.eval(a)
+    for kw in call.keywords:
+        if kw.arg:
+            params[kw.arg] = ev.eval(kw.value)
+    return params
+
+
+def _has_super_init(fn: ast.FunctionDef) -> bool:
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "__init__":
+            return True
+    return False
+
+
+def layer_info_for(name: str) -> LayerInfo | None:
+    return TORCH_LAYERS.get(name)
+
+
+def _tensor_numel(ex: _InitExec, e: ast.expr | None) -> int | None:
+    """numel of torch.zeros/ones/randn/empty/rand(*shape) style constructors."""
+    if not isinstance(e, ast.Call):
+        return None
+    q = ex.tb.index.qualname(ex.mod, e.func) or ""
+    if q.rsplit(".", 1)[-1] not in ("zeros", "ones", "randn", "rand", "empty", "full", "tensor"):
+        return None
+    if q.endswith("tensor"):
+        v = ex.ev.eval(e.args[0]) if e.args else V()
+        if v.known and isinstance(v.value, list):
+            return len(v.value)
+        return 1 if v.known and isinstance(v.value, int | float) else None
+    shape_args = e.args[:1] if q.endswith("full") else e.args
+    dims: list[int] = []
+    for a in shape_args:
+        v = ex.ev.eval(a)
+        if not v.known:
+            return None
+        if isinstance(v.value, list | tuple):
+            dims.extend(v.value)
+        else:
+            dims.append(v.value)
+    n = 1
+    for d in dims:
+        if not isinstance(d, int):
+            return None
+        n *= d
+    return n
