@@ -813,6 +813,8 @@ class Frame:
                 args, kwargs = self._args(e)
                 if f.attr in ("forward", "__call__") and base.inst is not None:
                     return self.fx.call_module(base.inst, args, kwargs, e, self.mod)
+                if base.inst is not None and f.attr in base.inst.children:  # self.transformer.wte(idx)
+                    return self.apply(ModRef(base.inst.children[f.attr]), args, kwargs, e)
                 return V()
             if isinstance(base, SeqT):
                 args, kwargs = self._args(e)

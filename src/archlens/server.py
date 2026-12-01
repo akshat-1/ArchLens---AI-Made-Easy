@@ -79,6 +79,7 @@ def _verify_payload(res: Any) -> dict[str, Any]:
 class AppState:
     projects: dict[str, Project]
     read_only: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
     def get(self, pid: str) -> Project:
         p = self.projects.get(pid)
@@ -97,6 +98,18 @@ class ExportRequest(BaseModel):
     zoom: str | None = "auto"
     format: Literal["svg", "pdf", "png", "tex"] = "svg"
     dpi: int = Field(300, ge=72, le=1200)
+
+
+class OpenRequest(BaseModel):
+    path: str = Field(..., min_length=1, description="a .py model file or a repo directory")
+    root: str | None = Field(None, description="repo root (defaults to a guess from the package layout)")
+    class_name: str | None = None
+    tier: Literal["auto", "1", "2", "3", "4"] = "auto"
+
+
+def _default_browse_dir(state: AppState) -> Path:
+    first = next(iter(state.projects.values()), None)
+    return first.root.parent if first is not None else Path.home()
 
 
 def _safe_path(root: Path, rel: str) -> Path:
@@ -149,21 +162,69 @@ def create_app(state: AppState) -> FastAPI:
         return {
             "version": __version__,
             "read_only": state.read_only,
-            "projects": [{"id": p.id, "name": p.name, "tier": p.effective_tier if p.ir is not None else None}
-                         for p in state.projects.values()],
+            "projects": [{"id": p.id, "name": p.name, "tier": p.effective_tier if p.ir is not None else None,
+                          "root": str(p.root), "entry": p.entry} for p in state.projects.values()],
             "frontend_built": (WEB_DIST / "index.html").is_file(),
         }
 
+    # ------------------------------------------------------------ open model
+    def _writable() -> None:
+        if state.read_only:
+            raise HTTPException(403, "read-only session: opening other folders is disabled")
+
+    @app.get("/api/fs/browse")
+    def fs_browse(path: str | None = None) -> dict[str, Any]:
+        from archlens.open_model import OpenModelError, browse
+
+        _writable()
+        try:
+            return browse(path or str(_default_browse_dir(state)))
+        except OpenModelError as e:
+            raise HTTPException(400, str(e)) from None
+
+    @app.get("/api/fs/model-file")
+    def fs_model_file(path: str, root: str | None = None) -> dict[str, Any]:
+        from archlens.open_model import OpenModelError, inspect_file
+
+        _writable()
+        try:
+            return inspect_file(path, root or None)
+        except OpenModelError as e:
+            raise HTTPException(400, str(e)) from None
+
+    @app.post("/api/projects")
+    def open_project(req: OpenRequest) -> dict[str, Any]:
+        from archlens.open_model import OpenModelError, resolve_open
+
+        _writable()
+        try:
+            root, entry = resolve_open(req.path, req.root or None, req.class_name or None)
+        except OpenModelError as e:
+            raise HTTPException(400, str(e)) from None
+        with state.lock:
+            for p in state.projects.values():
+                if p.root == root and p.entry == entry:
+                    return {"id": p.id, "name": p.name, "existing": True}
+            name = f"{entry.rpartition(':')[2]} · {root.name}" if entry else root.name
+            pid = project_id(name, set(state.projects))
+            state.projects[pid] = Project(pid, name, root, req.tier, entry)
+        return {"id": pid, "name": name, "existing": False}
+
+    def _analyzed(p: Project, force: bool = False) -> JSONResponse:
+        from archlens.analyzers.tier1_ast.analyze import EntryNotFound
+
+        try:
+            return JSONResponse(p.analyze(force).model_dump(mode="json"))
+        except EntryNotFound as e:
+            raise HTTPException(400, str(e)) from None
+
     @app.get("/api/projects/{pid}/ir")
     def get_ir(pid: str) -> JSONResponse:
-        p = state.get(pid)
-        ir = p.analyze()
-        return JSONResponse(ir.model_dump(mode="json"))
+        return _analyzed(state.get(pid))
 
     @app.post("/api/projects/{pid}/reanalyze")
     def reanalyze(pid: str) -> JSONResponse:
-        p = state.get(pid)
-        return JSONResponse(p.analyze(force=True).model_dump(mode="json"))
+        return _analyzed(state.get(pid), force=True)
 
     @app.get("/api/projects/{pid}/source")
     def source(pid: str, file: str = Query(...), line: int = Query(..., ge=1)) -> dict[str, Any]:

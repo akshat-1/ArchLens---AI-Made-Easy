@@ -3,6 +3,7 @@ import { useStore, type Tab } from "./store";
 import { Inspect } from "./views/Inspect";
 import { Edit } from "./views/Edit";
 import { PaperStudio } from "./views/PaperStudio";
+import { OpenModelDialog } from "./components/OpenModelDialog";
 
 export function App() {
   const { meta, ir, project, loading, error, tab } = useStore();
@@ -10,6 +11,8 @@ export function App() {
   const setProject = useStore((s) => s.setProject);
   const setTab = useStore((s) => s.setTab);
   const reanalyze = useStore((s) => s.reanalyze);
+  const openOpen = useStore((s) => s.openOpen);
+  const setOpenOpen = useStore((s) => s.setOpenOpen);
   useEffect(() => { init(); }, [init]);
 
   const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit", true]];
@@ -23,9 +26,12 @@ export function App() {
         <div className="brand"><span className="brand-mark" />ArchLens</div>
         {meta && meta.projects.length > 1 ? (
           <select className="select" value={project ?? ""} onChange={(e) => setProject(e.target.value)} aria-label="Project">
-            {meta.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            {meta.projects.map((p) => <option key={p.id} value={p.id} title={p.root}>{p.name}</option>)}
           </select>
-        ) : meta?.projects[0] && <span className="badge">{meta.projects[0].name}</span>}
+        ) : meta?.projects[0] && <span className="badge" title={meta.projects[0].root}>{meta.projects[0].name}</span>}
+        {meta && !meta.read_only && (
+          <button className="btn" onClick={() => setOpenOpen(true)} title="Analyze another model file or repo">Open model…</button>
+        )}
         <nav className="tabs">
           {tabs.map(([id, label, enabled]) => (
             <button key={id} className={tab === id ? "active" : ""} disabled={!enabled} onClick={() => setTab(id)}
@@ -46,6 +52,7 @@ export function App() {
           : !ir ? <div className="centered">{loading ? "Analyzing…" : "Loading…"}</div>
           : tab === "paper" ? <PaperStudio ir={ir} /> : tab === "edit" ? <Edit ir={ir} /> : <Inspect ir={ir} />}
       </main>
+      {openOpen && <OpenModelDialog onClose={() => setOpenOpen(false)} />}
     </div>
   );
 }

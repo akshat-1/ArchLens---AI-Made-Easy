@@ -9,6 +9,7 @@ from instance 0. A node missing on either side becomes a diagnostic, never a cra
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 
 from archlens.analyzers.tier1_ast.catalog import TORCH_LAYERS
 from archlens.ir.schema import ArchIR, Diagnostic, Edge, Node, Tier2Metrics
@@ -17,11 +18,30 @@ from archlens.ir.worker_schema import CallRecord, ModuleRecord, Tier2Payload
 STRUCTURAL = ("module", "container")
 
 
-def map_path(path: str, ids: set[str]) -> tuple[str | None, int, bool]:
-    """Tier 2 module path -> (Tier 1 id or None, own instance index, is any ancestor non-zero).
+Runs = dict[str, list[tuple[int, int]]]
 
-    ``own instance`` is the index collapsed at the *last* segment (``blocks.3`` -> 3); collapses
-    higher up (``blocks.3.attn``) only mark the path as a non-zero copy.
+
+def repeat_runs(ir: ArchIR) -> Runs:
+    """container id -> [(first index, count)] for collapsed sibling runs (``layers.1`` x26)."""
+    by_id = {n.id: n for n in ir.nodes}
+    runs: Runs = {}
+    for n in ir.nodes:
+        prefix, _, last = n.id.rpartition(".")
+        if not last.isdigit() or n.parent_group_id != prefix or n.repeat_count <= 1:
+            continue
+        parent = by_id.get(prefix)
+        count = n.repeat_count // max(1, parent.repeat_count if parent else 1)
+        if count > 1:
+            runs.setdefault(prefix, []).append((int(last), count))
+    return runs
+
+
+def map_path(path: str, ids: set[str], runs: Runs | None = None) -> tuple[str | None, int, bool]:
+    """Tier 2 module path -> (Tier 1 id or None, own instance index, is any ancestor non-first).
+
+    ``own instance`` is the offset inside the collapsed run at the *last* segment (``blocks.3`` ->
+    3; ``layers.7`` in the run ``layers.1`` x26 -> 6); collapses higher up (``blocks.3.attn``)
+    only mark the path as a non-first copy.
     """
     if path in ids:
         return path, 0, False
@@ -31,12 +51,15 @@ def map_path(path: str, ids: set[str]) -> tuple[str | None, int, bool]:
     for i, seg in enumerate(segs):
         cand = ".".join([*out, seg])
         if seg.isdigit() and cand not in ids:
-            zero = ".".join([*out, "0"])
-            if zero in ids:
-                out.append("0")
+            prefix, k = ".".join(out), int(seg)
+            start = next((st for st, c in (runs or {}).get(prefix, []) if st <= k < st + c), None)
+            if start is None and ".".join([*out, "0"]) in ids:
+                start = 0
+            if start is not None:
+                out.append(str(start))
                 if i == len(segs) - 1:
-                    own = int(seg)
-                elif int(seg):
+                    own = k - start
+                elif k != start:
                     other = True
                 continue
         out.append(seg)
@@ -59,6 +82,7 @@ def _metrics(rec: ModuleRecord, call: CallRecord | None) -> Tier2Metrics:
 def merge_tier2(ir: ArchIR, p: Tier2Payload) -> ArchIR:
     ids = {n.id for n in ir.nodes}
     by_id = {n.id: n for n in ir.nodes}
+    runs = repeat_runs(ir)
     diags: list[Diagnostic] = []
 
     # ---- map every Tier 2 module onto Tier 1
@@ -69,7 +93,7 @@ def merge_tier2(ir: ArchIR, p: Tier2Payload) -> ArchIR:
     for path, rec in p.modules.items():
         if path == "":
             continue
-        tid, inst, copy = map_path(path, ids)
+        tid, inst, copy = map_path(path, ids, runs)
         if tid is None:
             extra.append((path, rec))
             continue
@@ -127,14 +151,14 @@ def merge_tier2(ir: ArchIR, p: Tier2Payload) -> ArchIR:
     known = {n.id for n in nodes}
     for path, rec in sorted(extra, key=lambda kv: kv[0].count(".")):
         parent_path, _, leaf = path.rpartition(".")
-        pid, inst, copy = map_path(parent_path, known) if parent_path else (None, 0, False)
+        pid, inst, copy = map_path(parent_path, known, runs) if parent_path else (None, 0, False)
         if parent_path and pid is None:
             continue
         if inst != 0 or copy or added >= 500:
             continue
         parent = next((n for n in nodes if n.id == pid), None)
-        if parent is not None and (parent.class_ref or "").startswith("torch."):
-            continue  # internals of built-in layers (e.g. MultiheadAttention.out_proj)
+        if parent is not None and (parent.op_type == "External" or (parent.class_ref or "").startswith("torch.")):
+            continue  # internals of built-in / third-party layers (MultiheadAttention.out_proj, timm Mlp.fc1)
         nid = f"{pid}.{leaf}" if pid else leaf
         if nid in known:
             continue
@@ -167,6 +191,14 @@ def merge_tier2(ir: ArchIR, p: Tier2Payload) -> ArchIR:
     # ---- edge shapes
     inputs = {i.name: i for i in p.inputs}
     metr = {n.id: n.tier2_metrics for n in nodes if n.tier2_metrics}
+    parent_of = {n.id: n.parent_group_id for n in nodes}
+
+    def groups_of(nid: str) -> list[str]:
+        out, cur = [], parent_of.get(nid)
+        while cur and len(out) < 32:
+            out.append(cur)
+            cur = parent_of.get(cur)
+        return out
     edges: list[Edge] = []
     for e in ir.edges:
         shape, dtype = None, None
@@ -182,13 +214,27 @@ def merge_tier2(ir: ArchIR, p: Tier2Payload) -> ArchIR:
             m = metr.get(e.target)
             if m and m.input_shapes:
                 shape = m.input_shapes[0]
+        if shape is None:
+            shape = _boundary_shape(e, groups_of, metr)
         if dtype is None and e.source in mapped:
             c = mapped[e.source][1].calls
             dtype = c[0].dtype if c else None
         edges.append(e.model_copy(update={"tensor_shape": shape, "dtype": dtype}) if shape else e)
 
     # ---- forward problems / alignment sweep
-    if not p.forward_ok and p.forward_error is not None:
+    if not p.forward_ok and p.forward_error is not None and p.partial_forward:
+        fe = p.forward_error
+        diags.append(Diagnostic(
+            id="", severity="info", category="env", code="TIER2_PARTIAL_FORWARD",
+            node_id=_node_for(fe.module, known),
+            message=f"Tier 2 traced forward() up to {fe.module or 'a data-dependent op'}, where the model "
+                    f"routes on tensor values ({fe.type}: {(fe.message or '').split(chr(10))[0][:120]}); "
+                    "typical of Mixture-of-Experts gating. Shapes and FLOPs are exact up to there; "
+                    "parameter counts are exact for the whole model.",
+            suggestion="Blocks after that point show static shapes only. Real-data profiling (Tier 4) "
+                       "measures the routed experts.",
+        ))
+    elif not p.forward_ok and p.forward_error is not None:
         fe = p.forward_error
         diags.append(Diagnostic(
             id="", severity="warning", category="env", code="TIER2_FORWARD_FAILED",
@@ -228,6 +274,22 @@ def merge_tier2(ir: ArchIR, p: Tier2Payload) -> ArchIR:
         "nodes": nodes, "edges": edges, "model_meta": model_meta, "active_tiers": tiers,
         "diagnostics": [*kept, *numbered],
     })
+
+
+def _boundary_shape(e: Edge, groups_of: Callable[[str], list[str]], metr: dict[str, Tier2Metrics]):
+    """Shape of an op-level wire crossing a module boundary: the module's single output / input."""
+    gs, gt = groups_of(e.source), groups_of(e.target)
+    left = [g for g in gs if g not in gt]  # groups the value leaves, innermost first
+    for g in reversed(left):  # outermost: the value returned by that module's forward()
+        m = metr.get(g)
+        if m and m.output_shapes and len(m.output_shapes) == 1:
+            return m.output_shapes[0]
+    entered = [g for g in gt if g not in gs]
+    for g in reversed(entered):
+        m = metr.get(g)
+        if m and m.input_shapes and len(m.input_shapes) == 1:
+            return m.input_shapes[0]
+    return None
 
 
 def _node_for(module_path: str | None, ids: set[str]) -> str | None:

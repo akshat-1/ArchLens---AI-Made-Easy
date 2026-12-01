@@ -1,7 +1,12 @@
 import type { ArchIR } from "./types/generated";
 import type { VerificationReport } from "./types/ir";
 
-export interface ProjectRef { id: string; name: string; tier?: number | null }
+export interface ProjectRef { id: string; name: string; tier?: number | null; root?: string; entry?: string | null }
+export interface FsEntry { name: string; kind: "dir" | "py"; package?: boolean; size?: number }
+export interface FsListing { path: string; parent: string | null; home: string; entries: FsEntry[]; truncated: boolean }
+export interface ClassChoice { name: string; line: number; is_module: boolean; bases: string[]; lines: number; doc: string }
+export interface ModelFile { file: string; root: string; rel: string; classes: ClassChoice[]; suggested: string | null }
+export interface OpenReq { path: string; root?: string | null; class_name?: string | null; tier?: "auto" | "1" | "2" }
 export interface Meta { version: string; read_only: boolean; projects: ProjectRef[]; frontend_built: boolean }
 export interface SourceSlice { file: string; start: number; end: number; line: number; lines: string[] }
 export interface GitInfo {
@@ -48,6 +53,12 @@ const p = (pid: string) => `/api/projects/${encodeURIComponent(pid)}`;
 
 export const api = {
   meta: () => fetch("/api/meta").then(j<Meta>),
+  browse: (path?: string) => fetch(`/api/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ""}`).then(j<FsListing>),
+  modelFile: (path: string, root?: string) =>
+    fetch(`/api/fs/model-file?${new URLSearchParams({ path, ...(root ? { root } : {}) })}`).then(j<ModelFile>),
+  openProject: (req: OpenReq) =>
+    fetch("/api/projects", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(req) })
+      .then(j<{ id: string; name: string; existing: boolean }>),
   ir: (pid: string) => fetch(`${p(pid)}/ir`).then(j<ArchIR>),
   reanalyze: (pid: string) => fetch(`${p(pid)}/reanalyze`, { method: "POST" }).then(j<ArchIR>),
   source: (pid: string, file: string, line: number) =>

@@ -51,6 +51,7 @@ class ModelCfg(_Section):
     input_shapes: dict[str, list[int]] = Field(default_factory=dict)  # "x" or nested "batch.images"
     input_dtypes: dict[str, str] = Field(default_factory=dict)  # e.g. {"tokens": "int64"}
     sweep_sizes: list[int] | None = None  # extra spatial sizes for the Tier 2 alignment sweep
+    default_dtype: str | None = None  # e.g. "bfloat16"; auto-detected from torch.set_default_dtype(...)
     tier2_timeout_s: float = 180.0
 
 

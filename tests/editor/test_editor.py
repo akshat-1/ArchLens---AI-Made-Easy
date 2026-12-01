@@ -377,3 +377,57 @@ def test_git_dirty_warning(repo):
     assert res.report.ok and res.report.dirty_files == ["model.py"]
     assert res.report.stages[4].status == "warning"
     assert (repo / ".archlens").exists() is False or (repo / ".archlens" / ".gitignore").exists()
+
+
+def test_insert_after_repeated_blocks_goes_in_outer_forward(repo):
+    """The wire from the last block into the head is spliced once, in Net.forward, not in every Block."""
+    before, snap, h0 = (repo / "model.py").read_text(), _snapshot(repo), repo_hash(repo)
+    ir = _ir(repo)
+    e = next(e for e in ir.edges if e.target == "head" and e.source.startswith("blocks.0"))
+    res = _apply(repo, {"op": "INSERT_BLOCK_ON_EDGE", "edge_id": e.id, "block_type": "torch.nn.LayerNorm",
+                        "attr_name": "final_norm", "params": {"normalized_shape": 32}})
+    after = (repo / "model.py").read_text()
+    _assert_preserved(before, after, 1, 2)
+    assert "        return self.head(self.final_norm(x))\n" in after
+    assert "x = x + self.mlp(x)\n" in after  # Block.forward untouched
+    assert any("Net.forward" in m for s in res.report.stages for m in s.messages)
+    nodes = {n.id: n for n in _ir(repo).nodes}
+    assert "final_norm" in nodes and nodes["final_norm"].repeat_count == 1
+    _revert_and_check(repo, snap, h0)
+
+
+def test_static_width_needs_every_operand_known():
+    """`x + gate * f(x)` with an unknown gate must not inherit a stray width from another operand."""
+    from archlens.editor.shape_rules import propagate
+    from archlens.ir.schema import ArchIR, Edge, Node, ParamValue
+
+    def lin(i, o, name):
+        return Node(id=name, label=name, op_type="Linear", kind="module", class_ref="torch.nn.Linear",
+                    params_spec={"in_features": ParamValue(value=i, provenance="literal"),
+                                 "out_features": ParamValue(value=o, provenance="literal")})
+
+    nodes = [
+        Node(id="input:x", label="x", op_type="Input", kind="input"),
+        lin(8, 96, "ada"),            # chunked into 12 gates of width 8 (chunk is not in the IR)
+        Node(id="mystery", label="f", op_type="External", kind="module"),
+        Node(id="@mul", label="*", op_type="Mul", kind="op"),
+        lin(8, 8, "out"),
+    ]
+    edges = [Edge(id="e1", source="input:x", target="ada"), Edge(id="e2", source="input:x", target="mystery"),
+             Edge(id="e3", source="ada", target="@mul"), Edge(id="e4", source="mystery", target="@mul"),
+             Edge(id="e5", source="@mul", target="out")]
+    ir = ArchIR(repo_hash="sha256:x", nodes=nodes, edges=edges)
+    width, issues = propagate(ir)
+    assert "@mul" not in width
+    assert not issues
+
+
+def test_default_edit_warns_about_shadowing_yaml(tmp_path):
+    from archlens.editor.cst_patcher import config_twins
+
+    (tmp_path / "conf").mkdir()
+    (tmp_path / "conf" / "model.yaml").write_text("# hydra\nmodel:\n  num_heads: 16\n  depth: 12\n", encoding="utf-8")
+    (tmp_path / "other.yaml").write_text("num_heads: 8\nflag: true\n", encoding="utf-8")
+    assert config_twins(tmp_path, "num_heads", 16) == ["conf/model.yaml:3"]
+    assert config_twins(tmp_path, "depth", 12) == ["conf/model.yaml:4"]
+    assert config_twins(tmp_path, "flag", 1) == []  # True is not 1 here

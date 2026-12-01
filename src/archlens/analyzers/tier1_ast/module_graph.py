@@ -186,6 +186,15 @@ class TreeBuilder:
         self, parent: Inst, name: str, expr: ast.expr, env: dict[str, V], mod: PyModule, repeat: int = 1
     ) -> Inst | None:
         ev = Evaluator(self.index, mod, env, self.configs, parent.self_env)
+        while isinstance(expr, ast.IfExp):
+            # self.ffn = MLP(...) if layer_id < n_dense else MoE(...)   /   Expert(...) if ok else None
+            t = ev.eval(expr.test)
+            if t.known:
+                expr = expr.body if t.value else expr.orelse
+            else:  # undecidable: show the branch that builds a module
+                expr = expr.body if isinstance(expr.body, ast.Call | ast.IfExp) else expr.orelse
+        if isinstance(expr, ast.Constant) and expr.value is None:
+            return None
         loc = SourceLoc(file=mod.rel, line=expr.lineno, col=expr.col_offset)
         rep = parent.repeat_count * max(1, repeat)
         if isinstance(expr, ast.Call):
@@ -358,6 +367,13 @@ class TreeBuilder:
                 return self.expand_module_seq(arg, env, mod, owner, list_vars)
             if isinstance(expr.func, ast.Name) and expr.func.id in ("list", "tuple") and expr.args:
                 return self.expand_module_seq(expr.args[0], env, mod, owner, list_vars)
+            if isinstance(expr.func, ast.Name) and expr.func.id == "dict":
+                # nn.ModuleDict(dict(wte=nn.Embedding(...), h=nn.ModuleList([...])))  (GPT-style)
+                out = []
+                for a in expr.args:
+                    out.extend(self.expand_module_seq(a, env, mod, owner, list_vars))
+                out.extend(ChildSpec(kw.value, dict(env), 1, kw.arg) for kw in expr.keywords if kw.arg)
+                return out
             return [ChildSpec(expr, dict(env), 1)]
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
             return self.expand_module_seq(expr.left, env, mod, owner, list_vars) + self.expand_module_seq(
@@ -508,6 +524,9 @@ class _InitExec:
             if isinstance(value, ast.List | ast.ListComp) and _seq_mentions_call(value):
                 self.list_vars[target.id] = self._seq(value)
                 return
+            if _is_dict_of_modules(value):  # layers = dict(wte=..., h=...)  -> nn.ModuleDict(layers)
+                self.list_vars[target.id] = self._seq(value)
+                return
             if isinstance(value, ast.List) and not value.elts:
                 self.list_vars[target.id] = []
                 self.env[target.id] = V([], "literal")
@@ -517,6 +536,14 @@ class _InitExec:
                 lm[target.id] = (value, dict(self.env))
                 self.tb._local_modules = lm  # type: ignore[attr-defined]
             self.env[target.id] = self.ev.eval(value)
+            return
+        if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                and target.value.id in self.list_vars):
+            key = self.ev.eval(target.slice)  # layers["wpe"] = nn.Embedding(...)
+            if key.known and isinstance(key.value, str):
+                specs = self.list_vars[target.value.id]
+                specs[:] = [sp for sp in specs if sp.name != key.value]
+                specs.append(ChildSpec(value, dict(self.env), 1, key.value))
             return
         if isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple) and len(target.elts) == len(value.elts):
             for t, v in zip(target.elts, value.elts, strict=False):
@@ -530,6 +557,11 @@ class _InitExec:
             if q in ("torch.nn.Parameter", "torch.nn.parameter.Parameter"):
                 self.inst.param_attrs[attr] = (loc, "Parameter")
                 self.inst.param_counts[attr] = _tensor_numel(self, value.args[0] if value.args else None)
+                return
+        if isinstance(value, ast.IfExp):
+            child = self.tb.make_child(self.inst, attr, value, dict(self.env), self.mod)
+            if child is not None:
+                self.inst.children[attr] = child
                 return
         # Containers referencing previously built list vars
         if isinstance(value, ast.Call):
@@ -582,6 +614,13 @@ def _spec_is_module(tb: TreeBuilder, sp: ChildSpec, mod: PyModule) -> bool:
         return True
     ci = tb.index.class_for(q)
     return ci is not None and ci.is_module
+
+
+def _is_dict_of_modules(v: ast.expr) -> bool:
+    if isinstance(v, ast.Dict):
+        return all(k is not None for k in v.keys) and any(isinstance(x, ast.Call) for x in v.values)
+    return (isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "dict" and not v.args
+            and any(isinstance(kw.value, ast.Call) for kw in v.keywords))
 
 
 def _seq_mentions_call(node: ast.expr) -> bool:
@@ -692,3 +731,57 @@ def _tensor_numel(ex: _InitExec, e: ast.expr | None) -> int | None:
             return None
         n *= d
     return n
+
+
+# ----------------------------------------------------------------------------- folding
+MIN_FOLD = 2
+
+
+def _signature(inst: Inst, top: bool = True) -> tuple:
+    """Structure of a subtree; the run member's own ctor args (e.g. ``layer_id``) are ignored."""
+    from archlens.analyzers.tier1_ast.values import to_json
+
+    own = not top or not inst.children  # a leaf's args are its structure; a block's (layer_id) are not
+    params = tuple(sorted((k, repr(to_json(v.value))) for k, v in inst.params.items())) if own else ()
+    return (
+        inst.class_ref, inst.kind, inst.op_type, inst.container, inst.opaque, params,
+        tuple(sorted(inst.param_attrs)), tuple(sorted((k, v or 0) for k, v in inst.param_counts.items())),
+        tuple((n, _signature(c, False)) for n, c in inst.children.items()),
+    )
+
+
+def fold_identical_runs(root: Inst) -> int:
+    """Collapse runs of structurally identical unrolled siblings: ``layers.1 .. layers.26`` -> ``layers.1 x26``.
+
+    Loops like ``for i in range(n): self.layers.append(Block(i, args))`` must be unrolled because
+    ``i`` may change the structure (DeepSeek: layer 0 dense, the rest MoE); this re-collapses the
+    instances that turned out identical so the graph stays readable. Returns the number folded.
+    """
+    folded = 0
+    for c in list(root.children.values()):
+        folded += fold_identical_runs(c)
+    names = list(root.children)
+    if len(names) < MIN_FOLD or not all(n.isdigit() for n in names):
+        return folded
+    kids = [root.children[n] for n in names]
+    keep: dict[str, Inst] = {}
+    i = 0
+    while i < len(kids):
+        j = i + 1
+        if not kids[i].collapsed:
+            sig = _signature(kids[i])
+            while (j < len(kids) and not kids[j].collapsed and int(names[j]) == int(names[j - 1]) + 1
+                   and kids[j].source_init == kids[i].source_init  # same loop / comprehension
+                   and _signature(kids[j]) == sig):
+                j += 1
+        rep, run = kids[i], j - i
+        if run >= MIN_FOLD:
+            for d in rep.walk():
+                d.repeat_count *= run
+            rep.collapsed = True
+            folded += run - 1
+        keep[names[i]] = rep
+        i = j
+    root.children = keep
+    return folded
+

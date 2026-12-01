@@ -118,11 +118,13 @@ def inspect_repo(
                     cache_dir = None
         out = run_tier2(t1, settings, repo, python, cache_dir, settings.model.tier2_timeout_s, on_progress)
         cached = out.cached
+        for n in (out.request or {}).get("host_notes", []):
+            banners.append(("TIER2_NOTE", "info", f"Tier 2: {n}"))
         if out.payload is not None:
             ir = merge_tier2(ir, out.payload)
             ir = annotate_bounds(ir, settings.defaults.hardware)
             for w in (out.response.warnings if out.response else []):
-                if "Forward pass could not be traced" not in w:
+                if not w.startswith(("Forward pass could not be traced", "forward() stopped at")):
                     banners.append(("TIER2_NOTE", "info", f"Tier 2: {w}"))
         else:
             effective = 1

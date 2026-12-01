@@ -11,7 +11,7 @@ from archlens.analyzers.tier1_ast.indexer import ClassInfo, RepoIndex
 from archlens.analyzers.tier1_ast.lints.drift_audit import audit
 from archlens.analyzers.tier1_ast.lints.module_lints import lint_classes
 from archlens.analyzers.tier1_ast.lints.optim_lints import lint_optimizers
-from archlens.analyzers.tier1_ast.module_graph import Inst, TreeBuilder
+from archlens.analyzers.tier1_ast.module_graph import Inst, TreeBuilder, fold_identical_runs
 from archlens.analyzers.tier1_ast.recipe import build_recipe
 from archlens.analyzers.tier1_ast.script_exec import ScriptFacts, collect_facts
 from archlens.analyzers.tier1_ast.static_params import annotate
@@ -105,6 +105,40 @@ def _bindings(ci: ClassInfo, facts: dict[str, ScriptFacts]) -> tuple[list[V], di
     return [], {}
 
 
+def _inferred_configs(index: RepoIndex, configs: ConfigLoader, ci: ClassInfo, args: list[V],
+                      kwargs: dict[str, V], sink: DiagSink) -> tuple[list[V], dict[str, V]]:
+    """Fill constructor params that no script binds to a usable value (see config_infer)."""
+    from archlens.analyzers.tier1_ast.config_infer import (
+        infer_configs,
+        required_params,
+        to_static_value,
+    )
+    from archlens.analyzers.tier1_ast.values import UNKNOWN
+
+    init = index.mro_method(ci, "__init__")
+    if init is None:
+        return args, kwargs
+    req = [p.arg for p in required_params(init[1])]
+    bound = {req[i] for i, a in enumerate(args) if i < len(req) and a.value is not UNKNOWN}
+    bound |= {k for k, v in kwargs.items() if v.value is not UNKNOWN}
+    args, kwargs = list(args), dict(kwargs)
+    for ic in infer_configs(index, init[0], init[1], bound, configs):
+        v = to_static_value(index, configs, ic)
+        if v.value is UNKNOWN:
+            continue
+        pos = req.index(ic.param) if ic.param in req else -1
+        if 0 <= pos < len(args):
+            args[pos] = v
+        else:
+            kwargs[ic.param] = v
+        src = f"{len(ic.kwargs)} value(s) from {ic.source}" if ic.source else "its defaults"
+        sink.add("CONFIG_INFERRED", "info", "structure",
+                 f"No script builds `{ic.param}` in a way static analysis can follow; using "
+                 f"{ic.cls.name}() with {src}. Set [model] init_kwargs to describe another configuration.",
+                 ci.module.rel, ci.line_span[0])
+    return args, kwargs
+
+
 def _final_editability(inst: Inst, gb: GraphBuilder) -> str:
     if inst.editability == "managed":
         return "managed"
@@ -133,7 +167,9 @@ def analyze_tier1(root: Path, entry: str | None = None) -> Tier1Result:
     model_meta = None
     if entry_ci is not None:
         args, kwargs = _bindings(entry_ci, facts)
+        args, kwargs = _inferred_configs(index, configs, entry_ci, args, kwargs, sink)
         tree = TreeBuilder(index, configs).build_root(entry_ci, args, kwargs)
+        fold_identical_runs(tree)
         for inst in tree.walk():
             if inst is tree:
                 continue

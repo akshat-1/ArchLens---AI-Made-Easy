@@ -55,9 +55,15 @@ def _numel(shape: list[int | str]) -> int:
     return n
 
 
+NO_OP_TYPES = {"Identity", "Dropout"}  # free at inference: never "slow blocks"
+
+
 def _leaf_ids(ir: ArchIR) -> set[str]:
-    parents = {n.parent_group_id for n in ir.nodes if n.parent_group_id}
-    return {n.id for n in ir.nodes if n.kind == "module" and n.id not in parents and n.tier2_metrics}
+    # only child *modules* make a block non-leaf; inlined op / param nodes of its forward don't
+    parents = {n.parent_group_id for n in ir.nodes if n.parent_group_id and n.kind in ("module", "container")
+               and n.op_type not in NO_OP_TYPES}
+    return {n.id for n in ir.nodes
+            if n.kind == "module" and n.id not in parents and n.tier2_metrics and n.op_type not in NO_OP_TYPES}
 
 
 @dataclass
@@ -101,10 +107,16 @@ def roofline(ir: ArchIR, hw_key: str, batch: int | None = None, precision: str =
             continue
         m = n.tier2_metrics
         assert m is not None
+        if m.output_shapes is None and m.flops is None:
+            continue  # never called as a module (e.g. MLA uses wkv_b.weight directly); cost is in its parent
         k = _scale(n, batch, traced)
         flops = int((m.flops or 0) * k)
         acts = sum(_numel(s) for s in (m.input_shapes or [])) + sum(_numel(s) for s in (m.output_shapes or []))
-        nbytes = int(elem * ((m.param_count or 0) + acts * k))
+        weights = m.param_count or 0
+        if "embedding" in (n.op_type + (n.class_ref or "")).lower():
+            # a lookup reads only the gathered rows (= the output), not the whole table
+            weights = min(weights, int(sum(_numel(s) for s in (m.output_shapes or [])) * k))
+        nbytes = int(elem * (weights + acts * k))
         ai = flops / nbytes if nbytes else 0.0
         t = max(flops / peak, nbytes / bw) * 1e6 * n.repeat_count
         blocks.append(BlockRoof(n.id, n.label, n.op_type, n.repeat_count, flops, nbytes, round(ai, 2),

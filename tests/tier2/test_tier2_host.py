@@ -136,3 +136,99 @@ def test_cache_dir_override(tmp_path, monkeypatch):
     c = ResultCache(d)
     c.put("ab" * 32, {"x": 1})
     assert c.get("ab" * 32) == {"x": 1} and c.get("cd" * 32) is None
+
+
+# ----------------------------------------------------------------------------- HF-style config objects
+CFG_REPO = {
+    "pkg/__init__.py": "",
+    "pkg/configuration.py": '''\
+class NetConfig:
+    def __init__(self, hidden: int = 64, depth: int = 2, heads: int = 4, with_encoder: bool = True, **kw):
+        self.hidden, self.depth, self.heads, self.with_encoder = hidden, depth, heads, with_encoder
+''',
+    "pkg/model.py": '''\
+import torch.nn as nn
+from .configuration import NetConfig
+
+
+class Net(nn.Module):
+    def __init__(self, config: NetConfig):
+        super().__init__()
+        self.proj = nn.Linear(config.hidden, config.hidden)
+
+    def forward(self, x):
+        return self.proj(x)
+''',
+    "conf/model.yaml": "# training source of truth\nhidden: 128\ndepth: 6\nheads: 8\nlr: 0.001\n",
+}
+
+
+def _write(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+
+def test_config_object_built_from_matching_yaml(tmp_path):
+    from archlens.analyzers.tier1_ast.analyze import analyze_tier1
+    from archlens.analyzers.tier2_host import build_request
+
+    _write(tmp_path, CFG_REPO)
+    t1 = analyze_tier1(tmp_path, "pkg/model.py:Net")
+    req = build_request(t1, Settings(), tmp_path)
+    cfg = req["init_kwargs"]["config"]
+    assert cfg["__class__"] == "pkg.configuration.NetConfig"
+    assert cfg["kwargs"] == {"hidden": 128, "depth": 6, "heads": 8}
+    assert "with_encoder" in cfg["bool_params"]
+    assert req["host_notes"] and "conf/model.yaml" in req["host_notes"][0]
+    # user overrides merge into the auto-built object instead of replacing it
+    s = Settings.model_validate({"model": {"init_kwargs": {"config": {"with_encoder": False}}}})
+    cfg2 = build_request(t1, s, tmp_path)["init_kwargs"]["config"]
+    assert cfg2["kwargs"]["with_encoder"] is False and cfg2["kwargs"]["hidden"] == 128
+
+
+def test_hub_download_banner_suggests_switch():
+    from archlens.analyzers.tier2_host import failure_banner
+    from archlens.ir.worker_schema import WorkerResponse
+
+    resp = WorkerResponse.model_validate({"status": "error", "error": {
+        "type": "OSError", "message": "We couldn't connect to 'https://huggingface.co' to load the files"}})
+    req = {"init_kwargs": {"config": {"__class__": "p.C", "kwargs": {}, "bool_params": ["with_encoder", "flag"]}}}
+    msg = failure_banner(resp, "/py", req)
+    assert "never downloads" in msg and "config = { with_encoder = false }" in msg and "flag" not in msg
+
+
+def test_worker_runs_offline_unless_user_says_otherwise(tmp_path, monkeypatch):
+    """A stand-in worker echoes its environment: Hub access is off by default, user values win."""
+    monkeypatch.setenv("ARCHLENS_CACHE_HOME", str(tmp_path / "c"))
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "0")
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    pkg = tmp_path / "fake"
+    pkg.mkdir()
+    (pkg / "envdump.py").write_text(
+        "import json, os, sys\n"
+        "res = sys.argv[sys.argv.index('--response') + 1]\n"
+        "json.dump({'status': 'ok', 'payload': {k: os.environ.get(k) for k in "
+        "('HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE')}}, open(res, 'w'))\n")
+    monkeypatch.setenv("PYTHONPATH", str(pkg))
+    run = worker_launcher.run_worker(sys.executable, "envdump", {}, tmp_path, timeout=30)
+    assert run.response.payload == {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "0"}
+
+
+def test_third_party_internals_not_added_and_noops_skip_roofline():
+    ir = _ir()
+    nodes = [*ir.nodes, Node(id="mlp", label="Mlp", op_type="External", class_ref="timm.layers.Mlp"),
+             Node(id="skip", label="Identity", op_type="Identity", class_ref="torch.nn.Identity")]
+    ir = ir.model_copy(update={"nodes": nodes})
+    rec = {"type": "Linear", "class_ref": "torch.nn.modules.linear.Linear", "params": 4, "trainable": 4, "leaf": True,
+           "calls": [{"in": [[2, 8]], "out": [[2, 8]], "flops": 64, "act_bytes_fp16": 32}]}
+    ident = {**rec, "type": "Identity", "class_ref": "torch.nn.modules.linear.Identity", "params": 0, "trainable": 0,
+             "calls": [{"in": [[2, 8]], "out": [[2, 8]], "flops": 0, "act_bytes_fp16": 32}]}
+    p = _payload()
+    mods = {**p.model_dump(by_alias=True)["modules"], "mlp": {**rec, "type": "Mlp", "class_ref": "timm.layers.Mlp", "leaf": False},
+            "mlp.fc1": rec, "skip": ident}
+    merged = merge_tier2(ir, _payload(modules=mods))
+    ids = {n.id for n in merged.nodes}
+    assert "mlp.fc1" not in ids  # internals of a third-party layer stay sealed
+    assert "skip" not in {b["id"] for b in roofline(merged, "a100")["blocks"]}

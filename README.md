@@ -37,6 +37,9 @@ PyTorch architectures.
   - **Inspect view.** A collapsible graph with ×N blocks, color-by, click-to-source with
     `__init__` and `forward()` side by side, and parameter provenance chips.
   - **Side tabs.** Training recipe with LR curve, diagnostics, and git status/diff.
+  - **Open model…** Browse to any `.py` file, pick the `nn.Module` class (the top-level model is
+    suggested) and analyze it next to the current project. The repo root is guessed from the
+    package layout and can be changed. `archlens inspect path/to/model.py` does the same from the CLI.
 - **Paper Export Studio** (dashboard tab, or headless `archlens export`):
   - **Views.** Macro, module and detailed-op views. Macro view adds a zoom callout that expands one block.
   - **Look.** A clutter filter, orthogonal routing with outer rails for skip connections, and the
@@ -78,6 +81,7 @@ uv run archlens init --non-interactive --tier 1
 uv run archlens demo                                 # dashboard with both examples
 uv run archlens inspect examples/buggy_cnn          # analyze + open dashboard
 uv run archlens inspect examples/mini_dit --json ir.json   # headless IR
+uv run archlens inspect path/to/repo/model.py       # a single model file (root + class are guessed)
 uv run archlens export examples/mini_dit -o fig.pdf --preset okabe_ito --level macro
 uv run archlens export examples/mini_dit -o table.tex
 ```
@@ -102,7 +106,23 @@ input_shapes = { x = [2, 3, 224, 224] }                 # or nested: { "batch.im
 input_dtypes = { tokens = "int64" }
 init_kwargs  = { num_classes = 10 }                     # constructor args static analysis missed
 sweep_sizes  = [225, 256]                               # extra spatial sizes to test
+default_dtype = "bfloat16"                              # normally detected from torch.set_default_dtype(...)
 ```
+
+Things ArchLens works out on its own, and tells you about in the Issues tab:
+
+- **Config objects.** For `__init__(self, config)` (Hugging Face style, nanoGPT, dataclass configs),
+  ArchLens builds the config class from the YAML/JSON/TOML section that matches its fields (e.g. a
+  Hydra `model.yaml`), or from the class defaults. Override single fields with
+  `init_kwargs = { config = { with_encoder = false } }`.
+- **No downloads.** Workers run with `HF_HUB_OFFLINE=1`, so pretrained weights are never fetched
+  during analysis; already-cached ones still load. If a model needs a download, the banner names the
+  switch that turns the pretrained part off.
+- **Repo-local imports.** Script-style folders (`from kernel import ...` next to `model.py`) and
+  packages under a subfolder (`model/tiny_llm`) import as they do when you run the scripts.
+- **Mixture-of-Experts.** Routing that depends on tensor values (`torch.bincount`, `.tolist()`) can't
+  be traced without real data. Shapes and FLOPs are exact up to the first MoE layer, and parameter
+  counts are exact for the whole model.
 
 ArchLens keeps its local state (Tier 2 cache, edit history) in `<repo>/.archlens/`, which contains
 its own `.gitignore`.

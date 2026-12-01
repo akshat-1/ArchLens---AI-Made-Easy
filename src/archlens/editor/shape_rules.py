@@ -18,7 +18,10 @@ from archlens.ir.schema import ArchIR, Node
 PASS_THROUGH = {"Activation", "Dropout", "Identity", "Norm", "BatchNorm", "Add", "Sub", "Mul", "Div"}
 POSITIVE = ("in_features", "out_features", "in_channels", "out_channels", "embed_dim", "num_heads",
             "hidden_size", "dim", "d_model", "nhead", "num_embeddings", "embedding_dim", "num_features",
-            "num_channels", "num_groups", "kernel_size", "heads", "n_heads")
+            "num_channels", "num_groups", "kernel_size", "heads", "n_heads", "normalized_shape", "n_head",
+            "n_embd", "ndim", "hidden_features", "intermediate_size", "n_layer", "n_layers", "depth")
+DIM_NAMES = ("embed_dim", "d_model", "hidden_size", "dim", "n_embd")
+HEAD_NAMES = ("num_heads", "nhead", "heads", "n_heads", "n_head")
 
 
 @dataclass
@@ -32,8 +35,11 @@ class ShapeIssue:
 
 
 def _v(n: Node, *names: str):
+    """First non-null value among ``names``; also matches flattened config fields (``config.n_head``)."""
     for k in names:
         pv = n.params_spec.get(k)
+        if pv is None:
+            pv = next((p for key, p in n.params_spec.items() if key.rsplit(".", 1)[-1] == k), None)
         if pv is not None and pv.value is not None:
             return pv.value
     return None
@@ -56,10 +62,12 @@ def domain_issues(ir: ArchIR, only: set[str] | None = None) -> list[ShapeIssue]:
             continue
         for k in POSITIVE:
             v = _v(n, k)
+            if isinstance(v, list | tuple) and len(v) == 1:  # normalized_shape=[0]
+                v = v[0]
             if isinstance(v, int) and not isinstance(v, bool) and v <= 0:
                 out.append(ShapeIssue(None, n.id, f"{n.id}: {k} must be positive (got {v})"))
-        dim = _int(_v(n, "embed_dim", "d_model", "hidden_size", "dim"))
-        heads = _int(_v(n, "num_heads", "nhead", "heads", "n_heads"))
+        dim = _int(_v(n, *DIM_NAMES))
+        heads = _int(_v(n, *HEAD_NAMES))
         if dim and heads and dim % heads:
             out.append(ShapeIssue(None, n.id, f"{n.id}: embed_dim % num_heads != 0 ({dim} % {heads} = {dim % heads})"))
         ch, groups = _int(_v(n, "num_channels")), _int(_v(n, "num_groups"))
@@ -137,7 +145,8 @@ def propagate(ir: ArchIR) -> tuple[dict[str, tuple[int, str]], list[ShapeIssue]]
             width[nid] = (out, olayout or "last")
         elif n.op_type in PASS_THROUGH:
             known = [w for _, w in incoming if w]
-            if known and all(k == known[0] for k in known):
+            # x * gate / x + f(x): only trust the width when every operand's width is known
+            if known and len(known) == len(incoming) and all(k == known[0] for k in known):
                 width[nid] = known[0]
             elif want and layout:
                 width[nid] = (want, layout)

@@ -19,6 +19,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import libcst as cst
 
@@ -525,6 +526,10 @@ def apply_update_param(op: UpdateParamOp, ir: ArchIR, ws: Workspace) -> list[str
         ws.set(file, ed.run(loc))
         if pv.provenance != "literal":
             notes.append(f"changed the {pv.provenance.replace('_', ' ')} at {pv.ref}; every user of that default changes")
+            twins = config_twins(ws.root, op.param, pv.value)
+            if twins:
+                notes.append(f"heads-up: `{op.param}: {pv.value!r}` is also set in {', '.join(twins)}. If your "
+                             "training run loads that file (e.g. via Hydra), it overrides this default: edit it there too")
         return notes
     # detach_literal, or a parameter not passed yet: write it at this layer's constructor call.
     if node.source_init is None:
@@ -583,7 +588,7 @@ def apply_insert(op: InsertBlockOnEdgeOp, ir: ArchIR, ws: Workspace) -> list[str
     # ---- paired __init__ + forward patch
     if tgt.kind == "output" and src.source_forward is None:
         raise EditError("insert before the output is not supported for this edge")
-    rel, loc, value, fn, cls = _splice_site(src, tgt, ws)
+    rel, loc, value, fn, cls = _splice_site(src, tgt, ws, ir)
     init = method(cls, "__init__")
     if init is None:
         raise EditError(f"class {cls.name.value} has no __init__")
@@ -626,10 +631,25 @@ def _method_scope(loc: Located, node: cst.CSTNode | None):
     return fn, cls
 
 
-def _splice_site(src: Node, tgt: Node, ws: Workspace):
+def _chain(ir: ArchIR | None, n: Node) -> list[Node]:
+    """``n`` and its enclosing groups, innermost first."""
+    if ir is None:
+        return [n]
+    by_id = {x.id: x for x in ir.nodes}
+    out, cur = [n], n
+    while cur.parent_group_id and cur.parent_group_id in by_id and len(out) < 32:
+        cur = by_id[cur.parent_group_id]
+        out.append(cur)
+    return out
+
+
+def _splice_site(src: Node, tgt: Node, ws: Workspace, ir: ArchIR | None = None):
     """Where to splice a block on the edge src -> tgt: (file, located, expr to wrap, fn, class).
 
     * src and tgt are used in the same method: wrap the exact operand inside tgt's expression;
+    * src is produced inside a submodule and consumed after it (e.g. last ``block`` ->
+      ``self.final_layer(x)``): lift src to the enclosing call (``x = block(x)``) and wrap the
+      operand at tgt's (lifted) call, as long as that call is not itself repeated;
     * the edge crosses into a submodule (e.g. ``x = self.embed(x)`` -> ``Block.forward``): wrap
       the producing expression where src is computed, in the outer method;
     * src is a forward() argument: wrap its use at tgt.
@@ -656,10 +676,138 @@ def _splice_site(src: Node, tgt: Node, ws: Workspace):
     if e_t is not None and fn_t is not None and cls_t is not None and (same or e_s is None):
         value = find_edge_value(loc_t, e_t, src, fn_t)  # type: ignore[arg-type]
         return tgt.source_forward.file, loc_t, value, fn_t, cls_t  # type: ignore[union-attr]
+    if e_s is not None:
+        lifted = _lifted_site(src, tgt, ir, located)
+        if lifted is not None:
+            return lifted
     if e_s is not None and fn_s is not None and cls_s is not None:
         return src.source_forward.file, loc_s, e_s, fn_s, cls_s  # type: ignore[union-attr]
     raise EditError(f"the edge {src.id} -> {tgt.id} runs through a helper function; "
                     "insert on an edge inside a module's forward()")
+
+
+def _class_site(ir: ArchIR, group: Node | None) -> tuple[str, str] | None:
+    """(file, class name) whose forward() wires the children of ``group`` (None = the model)."""
+    if group is None:
+        m = ir.model_meta
+        return (m.file_path, m.class_name) if m else None
+    for rm in ir.repo_modules:
+        if rm.class_ref == group.class_ref:
+            return rm.file, rm.name
+    return None
+
+
+def _child_call(loc: Located, fn: cst.FunctionDef, attr: str) -> cst.Call | None:
+    """The call of ``self.<attr>`` in ``fn``: direct, indexed, or through ``for blk in self.<attr>:``."""
+    loop_vars: set[str] = set()
+    want = f"self.{attr}"
+
+    def is_attr(x: cst.CSTNode) -> bool:  # self.blocks / self.transformer.h (through a ModuleDict)
+        return isinstance(x, cst.Attribute) and loc.code(x) == want
+
+    for d in _descendants(fn):
+        if isinstance(d, cst.For):
+            it = d.iter
+            if isinstance(it, cst.Call) and loc.code(it.func) == "enumerate" and it.args:
+                it = it.args[0].value
+            if is_attr(it) and isinstance(d.target, cst.Name):
+                loop_vars.add(d.target.value)
+            elif is_attr(it) and isinstance(d.target, cst.Tuple) and d.target.elements:
+                last = d.target.elements[-1].value
+                if isinstance(last, cst.Name):
+                    loop_vars.add(last.value)
+    for d in _descendants(fn):
+        if not isinstance(d, cst.Call):
+            continue
+        f = d.func
+        if isinstance(f, cst.Subscript):
+            f = f.value
+        if is_attr(f) or (isinstance(f, cst.Name) and f.value in loop_vars):
+            return d
+    return None
+
+
+def _in_loop(loc: Located, node: cst.CSTNode, fn: cst.FunctionDef) -> bool:
+    for a in loc.ancestors(node):
+        if a is fn:
+            return False
+        if isinstance(a, cst.For | cst.While):
+            return True
+    return False
+
+
+def _lifted_site(src: Node, tgt: Node, ir: ArchIR | None, located: Callable[[str], Located]):
+    """Splice at the lowest common ancestor's forward(): ``x = block(x)`` ... ``self.head(x)``.
+
+    Used when src lives inside a submodule (e.g. the last of N repeated blocks) and the value is
+    consumed after it returns; wrapping the producer instead would change every repeat.
+    """
+    if ir is None:
+        return None
+    cs, ct = _chain(ir, src), _chain(ir, tgt)
+    t_ids = {x.id for x in ct}
+    lca = next((x for x in cs[1:] if x.id in t_ids), None)
+    if lca is None and (cs[-1].parent_group_id or ct[-1].parent_group_id):
+        return None
+    a = next((x for x in cs if x.parent_group_id == (lca.id if lca else None)), None)
+    b = next((x for x in ct if x.parent_group_id == (lca.id if lca else None)), None)
+    if a is None or b is None or a is src or a is b:
+        return None
+    by_id = {x.id: x for x in ir.nodes}
+    owner = lca
+    while owner is not None and owner.kind == "container":  # ModuleDict / ModuleList have no forward()
+        owner = by_id.get(owner.parent_group_id) if owner.parent_group_id else None
+    site = _class_site(ir, owner)
+    if site is None:
+        return None
+    rel, cname = site
+    loc = located(rel)
+    cls = loc.class_named(cname)
+    fn = method(cls, "forward") if cls is not None else None
+    if cls is None or fn is None:
+        return None
+    rel_a = a.id[len(owner.id) + 1:] if owner else a.id  # e.g. "transformer.h" (dotted through containers)
+    e_a = _child_call(loc, fn, rel_a)
+    if b is tgt and tgt.source_forward is not None and tgt.source_forward.file == rel:
+        e_b = locate_use(loc, tgt)
+    else:
+        rel_b = b.id[len(owner.id) + 1:] if owner else b.id
+        e_b = _child_call(loc, fn, rel_b)
+    if e_a is None or e_b is None or _method_scope(loc, e_b)[0] is not fn or _in_loop(loc, e_b, fn):
+        return None  # the consumer runs per iteration: fall back to wrapping the producer
+    stmt = loc.statement(e_a)
+    if not (isinstance(stmt, cst.SimpleStatementLine) and isinstance(stmt.body[0], cst.Assign)):
+        return None
+    asg = stmt.body[0]
+    if asg.value is not e_a or len(asg.targets) != 1 or not isinstance(asg.targets[0].target, cst.Name):
+        return None
+    hit = _name_in(e_b, asg.targets[0].target.value, loc)
+    return (rel, loc, hit, fn, cls) if hit is not None else None
+
+
+def config_twins(root: Path, key: str, value: Any, limit: int = 3) -> list[str]:
+    """``file:line`` of YAML/JSON/TOML entries named ``key`` holding ``value`` (shadowing a default)."""
+    from archlens.analyzers.tier1_ast.values import ConfigLoader
+    from archlens.repo import iter_repo_files
+
+    loader, out = ConfigLoader(root), []
+    for f in iter_repo_files(root, {".yaml", ".yml", ".json", ".toml"})[:400]:
+        node = loader.load(f.rel)
+        if node is None:
+            continue
+        stack: list[tuple[Any, str]] = [(node.data, "")]
+        while stack and len(out) < limit:
+            data, kp = stack.pop()
+            if not isinstance(data, dict):
+                continue
+            for k, v in data.items():
+                path = f"{kp}.{k}" if kp else str(k)
+                if str(k) == key and not isinstance(v, dict | list) and isinstance(v, bool) == isinstance(value, bool) and v == value:
+                    line = node.lines.get(path)
+                    out.append(f"{f.rel}:{line}" if line else f.rel)
+                elif isinstance(v, dict):
+                    stack.append((v, path))
+    return out
 
 
 def _local_names(loc: Located, fn: cst.FunctionDef) -> set[str]:

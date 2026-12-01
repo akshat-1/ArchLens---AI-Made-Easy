@@ -148,3 +148,69 @@ def test_project_adopt_keeps_worker_python(repo):
     p = next(iter(make_state([repo], tier="1").projects.values()))
     p.adopt(SimpleNamespace(ir="IR", banners=[], effective_tier=2, worker_python="/x/python"))
     assert (p.ir, p.effective_tier, p.worker_python) == ("IR", 2, "/x/python")
+
+
+# ----------------------------------------------------------------------------- open model
+def _pkg_repo(root):
+    (root / "pkg" / "sub").mkdir(parents=True)
+    (root / "pyproject.toml").write_text("[project]\nname='x'\n")
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "sub" / "__init__.py").write_text("")
+    (root / "pkg" / "sub" / "net.py").write_text('''\
+import torch.nn as nn
+
+
+class Out:
+    """Not a module."""
+
+
+class Block(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(4, 4)
+
+    def forward(self, x):
+        return self.fc(x)
+
+
+class Net(nn.Module):
+    """The top model."""
+
+    def __init__(self):
+        super().__init__()
+        self.a = Block()
+        self.b = Block()
+
+    def forward(self, x):
+        return self.b(self.a(x))
+''')
+    return root / "pkg" / "sub" / "net.py"
+
+
+def test_open_model_browse_inspect_and_add(client, tmp_path):
+    f = _pkg_repo(tmp_path / "other")
+    ls = client.get("/api/fs/browse", params={"path": str(f.parent)}).json()
+    assert {e["name"] for e in ls["entries"]} == {"__init__.py", "net.py"} and ls["parent"]
+    info = client.get("/api/fs/model-file", params={"path": str(f)}).json()
+    assert info["root"] == str((tmp_path / "other").resolve()) and info["rel"] == "pkg/sub/net.py"
+    assert info["suggested"] == "Net"
+    assert {c["name"]: c["is_module"] for c in info["classes"]} == {"Out": False, "Block": True, "Net": True}
+    r = client.post("/api/projects", json={"path": str(f), "tier": "1"}).json()
+    assert r["existing"] is False and r["name"] == "Net · other"
+    assert client.post("/api/projects", json={"path": str(f), "tier": "1"}).json()["existing"] is True
+    ir = client.get(f"/api/projects/{r['id']}/ir").json()
+    assert ir["model_meta"]["class_name"] == "Net" and ir["model_meta"]["file_path"] == "pkg/sub/net.py"
+    meta = client.get("/api/meta").json()
+    assert any(p["id"] == r["id"] and p["entry"] == "pkg/sub/net.py:Net" for p in meta["projects"])
+    # choosing another class works; bad input is a 400, not a crash
+    blk = client.post("/api/projects", json={"path": str(f), "class_name": "Block", "tier": "1"}).json()
+    assert client.get(f"/api/projects/{blk['id']}/ir").json()["model_meta"]["class_name"] == "Block"
+    assert client.post("/api/projects", json={"path": str(f), "class_name": "Nope"}).status_code == 400
+    assert client.get("/api/fs/model-file", params={"path": str(tmp_path / "missing.py")}).status_code == 400
+    assert client.get("/api/fs/browse", params={"path": str(tmp_path / "nope")}).status_code == 400
+
+
+def test_open_model_disabled_when_read_only(examples, tmp_path):
+    c = TestClient(create_app(make_state([examples / "mini_dit"], tier="1", read_only=True)))
+    assert c.get("/api/fs/browse").status_code == 403
+    assert c.post("/api/projects", json={"path": str(tmp_path)}).status_code == 403

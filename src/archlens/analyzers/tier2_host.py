@@ -6,6 +6,7 @@ orchestrator can keep serving the Tier 1 graph.
 
 from __future__ import annotations
 
+import ast
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -165,8 +166,17 @@ def build_request(t1: Tier1Result, settings: Settings, repo_root: Path) -> dict[
             skipped.append(k)
         else:
             init_kwargs[k] = e
-    init_kwargs.update(settings.model.init_kwargs)
-    skipped = [s for s in skipped if s not in settings.model.init_kwargs]
+    notes: list[str] = []
+    if init is not None:
+        _fill_config_objects(t1, init, len(init_args), init_kwargs, settings.model.init_kwargs, notes)
+    for k, v in settings.model.init_kwargs.items():
+        cur = init_kwargs.get(k)
+        if isinstance(v, dict) and "__class__" not in v and isinstance(cur, dict) and "__class__" in cur:
+            # `config = { with_encoder = false }` overrides fields of an auto-built config object
+            init_kwargs[k] = {**cur, "kwargs": {**cur.get("kwargs", {}), **v}}
+        else:
+            init_kwargs[k] = v
+    skipped = [s for s in skipped if s not in init_kwargs]
 
     env = {k: to_json(v.value) for k, v in (t1.root.params.items() if t1.root else [])}
     env.update(init_kwargs)
@@ -185,10 +195,79 @@ def build_request(t1: Tier1Result, settings: Settings, repo_root: Path) -> dict[
         "input_dtypes": dict(settings.model.input_dtypes),
         "sweep_sizes": settings.model.sweep_sizes,
         "input_hints": hints,
+        "host_notes": notes,
+        "default_dtype": _default_dtype(t1, settings, notes),
     }
 
 
+_DTYPES = {"bfloat16", "float16", "half", "float64", "double", "float32", "float"}
+
+
+def _default_dtype(t1: Tier1Result, settings: Settings, notes: list[str]) -> str | None:
+    """``torch.set_default_dtype(torch.bfloat16)`` in the repo's scripts -> build the same way."""
+    if settings.model.default_dtype:
+        return settings.model.default_dtype
+    found: list[tuple[str, str]] = []
+    for rel, mod in sorted(t1.index.by_rel.items()):
+        if mod.tree is None or "set_default_dtype" not in mod.source:
+            continue
+        for n in ast.walk(mod.tree):
+            if (isinstance(n, ast.Call) and n.args and t1.index.qualname(mod, n.func) == "torch.set_default_dtype"
+                    and isinstance(n.args[0], ast.Attribute) and n.args[0].attr in _DTYPES):
+                found.append((n.args[0].attr, f"{rel}:{n.lineno}"))
+    picks = {d for d, _ in found}
+    if len(picks) != 1:
+        return None  # none, or scripts disagree: keep torch's float32 default
+    dt = {"half": "float16", "double": "float64", "float": "float32"}.get(found[0][0], found[0][0])
+    if dt != "float32":
+        notes.append(f"built with torch default dtype {dt}, as {found[0][1]} sets it "
+                     "(override with [model] default_dtype)")
+    return dt
+
+# ----------------------------------------------------------------------------- config objects
+def _fill_config_objects(t1: Tier1Result, init: tuple[Any, Any], n_pos: int, init_kwargs: dict[str, Any],
+                         user: dict[str, Any], notes: list[str]) -> None:
+    """HF-style ``__init__(self, config)``: build the config class from the best-matching YAML."""
+    from archlens.analyzers.tier1_ast.config_infer import infer_configs, required_params
+
+    owner, fn = init
+    req = [p.arg for p in required_params(fn)]
+    skip = set(init_kwargs) | set(req[:n_pos])
+    skip |= {k for k, v in user.items() if not isinstance(v, dict) or "__class__" in v}
+    for ic in infer_configs(t1.index, owner, fn, skip):
+        init_kwargs[ic.param] = {"__class__": ic.cls.key, "kwargs": dict(ic.kwargs), "bool_params": ic.bool_params}
+        src = f"{len(ic.kwargs)} value(s) from {ic.source}" if ic.source else "its default values"
+        notes.append(f"`{ic.param}` was built as {ic.cls.name}() using {src}; other fields keep the class "
+                     f"defaults. Override them under [model] init_kwargs, e.g. {ic.param} = {{ ... }}.")
+
+
 # ----------------------------------------------------------------------------- run
+HUB_MARKERS = ("HF_HUB_OFFLINE", "OfflineModeIsEnabled", "LocalEntryNotFoundError", "offline mode",
+               "huggingface.co", "couldn't connect to", "Cannot find the requested files in the disk cache")
+_PRETRAINED_HINTS = ("pretrain", "with_", "load", "encoder", "backbone", "use_")
+
+
+def _pretrained_flags(request: dict[str, Any] | None) -> list[str]:
+    """`config = { with_encoder = false }`-style suggestions from boolean True constructor values."""
+    out: list[str] = []
+
+    def walk(d: Any, prefix: str) -> None:
+        if not isinstance(d, dict):
+            return
+        if "__class__" in d:
+            kw = d.get("kwargs", {})
+            implied = {b: True for b in d.get("bool_params", []) if b not in kw}
+            return walk({**implied, **kw}, prefix)
+        for k, v in d.items():
+            if v is True and any(h in k.lower() for h in _PRETRAINED_HINTS):
+                out.append(f"{prefix}{k} = false" if not prefix else f"{prefix[:-1]} = {{ {k} = false }}")
+            elif isinstance(v, dict) and not prefix:
+                walk(v, f"{k}.")
+
+    walk((request or {}).get("init_kwargs", {}), "")
+    return out[:3]
+
+
 def failure_banner(resp: WorkerResponse, python: str, request: dict[str, Any] | None) -> str:
     err = resp.error
     if err is None:
@@ -202,12 +281,37 @@ def failure_banner(resp: WorkerResponse, python: str, request: dict[str, Any] | 
                 f"installed in `{python}`. Install it there (`{python} -m pip install "
                 f"{err.missing_module}`) or point ArchLens at the project's environment. "
                 "Showing the Tier 1 static graph.")
+    msg = f"{err.type}: {err.message}"
+    if any(s in msg for s in HUB_MARKERS):
+        flags = _pretrained_flags(request)
+        tip = (f" or switch it off for analysis under [model] init_kwargs ({', '.join(flags)})" if flags else
+               " or disable the pretrained part under [model] init_kwargs")
+        return ("Tier 2 stopped because the model downloads pretrained weights from the Hugging Face Hub, "
+                "and ArchLens never downloads during analysis. Download them once with "
+                f"`huggingface-cli download <repo-id>`{tip}. Showing the Tier 1 static graph.")
     extra = ""
     if request and request.get("unresolved_init_args") and err.type == "TypeError":
         extra = (" Constructor arguments ArchLens could not resolve statically: "
                  f"{', '.join(request['unresolved_init_args'][:6])}. Set them under "
                  "[model] init_kwargs in .archlens.toml.")
-    return f"Tier 2 tracing failed ({err.type}: {err.message[:300]}).{extra} Showing the Tier 1 static graph."
+    detail = err.message[:300] or _failing_line(err.traceback, request) or "no message"
+    return f"Tier 2 tracing failed ({err.type}: {detail}).{extra} Showing the Tier 1 static graph."
+
+
+def _failing_line(tb: str | None, request: dict[str, Any] | None) -> str | None:
+    """``model.py:122 `assert config.vocab_size is not None` `` from the innermost repo frame."""
+    import re
+
+    if not tb:
+        return None
+    root = (request or {}).get("repo_root") or ""
+    frames = re.findall(r'File "([^"]+)", line (\d+), in [^\n]*\n\s+([^\n]+)', tb)
+    mine = [f for f in frames if root and f[0].startswith(root)] or frames
+    if not mine:
+        return None
+    file, line, code = mine[-1]
+    rel = file[len(root):].lstrip("/\\") if root and file.startswith(root) else Path(file).name
+    return f"{rel}:{line} `{code.strip()[:160]}`"
 
 
 def run_tier2(

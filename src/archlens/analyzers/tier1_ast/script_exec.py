@@ -9,13 +9,13 @@ and torchvision preprocessing constants.
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Any
 
 from archlens.analyzers.tier1_ast.catalog import FUNCTIONAL_LOSSES, TORCH_LOSSES
 from archlens.analyzers.tier1_ast.indexer import PyModule, RepoIndex
-from archlens.analyzers.tier1_ast.values import ConfigLoader, Evaluator, V, mapping_items
+from archlens.analyzers.tier1_ast.values import ConfigLoader, DictV, Evaluator, V, mapping_items
 
 TRAIN_WORDS = ("train", "finetune", "fine_tune", "pretrain", "fit")
 EVAL_WORDS = ("eval", "infer", "predict", "sample", "valid", "demo", "generate", "inference", "test")
@@ -270,6 +270,25 @@ class ScriptExecutor:
             if self._is_model_expr(value, target.id):
                 self.facts.model_vars.add(target.id)
             self._composite_loss(target.id, value)
+        elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+            # model_args['vocab_size'] = meta_vocab_size if ... else 50304  (a later override)
+            cur = self.env.get(target.value.id)
+            key = self.ev.eval(target.slice)
+            if cur is not None and isinstance(cur.value, DictV):
+                items = dict(cur.value.items_)
+                if key.known:
+                    items[str(key.value)] = val
+                else:  # unknown key: any entry may have changed
+                    items = {k: V(expr=f"{target.value.id}[?]") for k in items}
+                self.env[target.value.id] = replace(cur, value=DictV(items))
+            elif cur is not None and isinstance(cur.value, dict) and key.known:
+                d = dict(cur.value)
+                if val.known:
+                    d[key.value] = val.value
+                    self.env[target.value.id] = replace(cur, value=d)
+                else:
+                    self.env[target.value.id] = V(DictV({str(k): V(v, cur.prov, cur.ref) for k, v in d.items()}
+                                                        | {str(key.value): val}), cur.prov, cur.ref)
         elif isinstance(target, ast.Tuple | ast.List):
             # model, opt = accelerator.prepare(model, opt)
             if isinstance(value, ast.Call) and value.args:

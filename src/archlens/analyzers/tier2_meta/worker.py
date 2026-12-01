@@ -17,6 +17,7 @@ Steps:
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import itertools
 import os
@@ -30,6 +31,7 @@ BATCH = 2
 SEQ = 16
 SPATIAL_DEFAULTS = (32, 64, 224, 16, 28, 128, 256)
 TIME_NAMES = {"t", "timestep", "timesteps", "time", "times", "sigma", "sigmas", "noise_level", "step", "steps"}
+TOKEN_NAMES = {"tokens", "input_ids", "idx", "ids", "token_ids", "input_tokens", "tok", "toks", "src_tokens"}
 LABEL_NAMES = {"y", "label", "labels", "class_labels", "cls", "class_ids", "classes", "target", "targets"}
 MAX_ATTEMPTS = 32
 
@@ -67,26 +69,51 @@ def decode(v: Any) -> Any:
     return v
 
 
+def _local_dir(root: str, parts: list[str], name: str) -> str | None:
+    """Directory along the entry's path that holds module ``name`` as a file or package."""
+    head = name.split(".")[0]
+    for j in range(len(parts), -1, -1):
+        d = os.path.join(root, *parts[:j])
+        if os.path.isfile(os.path.join(d, head + ".py")) or os.path.isfile(os.path.join(d, head, "__init__.py")):
+            return d
+    return None
+
+
 def import_entry(root: str, dotted: str, cls_name: str) -> Any:
-    """Import ``dotted`` from the repo, tolerating src/ layouts and script-style folders."""
+    """Import ``dotted`` from the repo, tolerating src/ layouts and script-style folders.
+
+    Repo-local absolute imports (``from kernel import ...`` next to model.py, or
+    ``from tiny_llm.x import ...`` with the package under ``model/``) put that folder on sys.path,
+    the way running the scripts from their own directory would.
+    """
     parts = dotted.split(".")
     errors: list[BaseException] = []
+    added: set[str] = set()
     for k in range(len(parts)):
         base = os.path.join(root, *parts[:k])
         name = ".".join(parts[k:])
         if base not in sys.path:
             sys.path.insert(0, base)
-        try:
-            mod = importlib.import_module(name)
-            return getattr(mod, cls_name)
-        except ModuleNotFoundError as e:
-            # A *third-party* import failing inside the repo is final: report it.
-            prefixes = {".".join(parts[k:j]) for j in range(k + 1, len(parts) + 1)}
-            if e.name and e.name not in prefixes:
-                raise
-            errors.append(e)
-        except AttributeError as e:
-            errors.append(e)
+        for _ in range(8):
+            try:
+                mod = importlib.import_module(name)
+                return getattr(mod, cls_name)
+            except ModuleNotFoundError as e:
+                prefixes = {".".join(parts[k:j]) for j in range(k + 1, len(parts) + 1)}
+                if e.name and e.name not in prefixes:
+                    d = _local_dir(root, parts[:-1], e.name)
+                    if d is None or d in added:
+                        raise  # a third-party package that really is missing: report it
+                    added.add(d)
+                    sys.path.insert(0, d)
+                    for m in [m for m in sys.modules if m == name or m.startswith(name + ".")]:
+                        sys.modules.pop(m, None)
+                    continue
+                errors.append(e)
+                break
+            except AttributeError as e:
+                errors.append(e)
+                break
     raise errors[-1] if errors else ImportError(dotted)
 
 
@@ -152,7 +179,12 @@ def candidates(name: str, mod: Any, hints: dict[str, Any]) -> list[tuple[list[in
         out.append(([B], "float32"))
     if n in LABEL_NAMES:
         out.append(([B], "int64"))
+    if n in TOKEN_NAMES:
+        out.append(([B, T], "int64"))
     leaf = _first_leaf(mod) if mod is not None else None
+    if leaf is not None and not isinstance(leaf, nn.Embedding) and "embedding" in type(leaf).__name__.lower() \
+            and getattr(getattr(leaf, "weight", None), "dim", lambda: 0)() == 2:
+        out += [([B, T], "int64"), ([B], "int64")]  # custom embeddings (ParallelEmbedding, LoraEmbedding)
     if isinstance(leaf, nn.Conv1d | nn.ConvTranspose1d):
         out += [([B, leaf.in_channels, s], "float32") for s in [T * 4, *sp[:3]]]
     elif isinstance(leaf, nn.Conv2d | nn.ConvTranspose2d):
@@ -219,6 +251,9 @@ def _shapes(obj: Any, out: list[list[int]], depth: int = 0) -> list[list[int]]:
     elif isinstance(obj, dict):
         for x in obj.values():
             _shapes(x, out, depth + 1)
+    elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):  # e.g. a ModelOutput-style result
+        for f in dataclasses.fields(obj):
+            _shapes(getattr(obj, f.name, None), out, depth + 1)
     return out
 
 
@@ -322,6 +357,8 @@ def _make_input(spec: tuple[list[int], str]) -> Any:
 
     shape, dt = spec
     dtype = getattr(torch, dt)
+    if dtype == torch.float32 and torch.get_default_dtype() != torch.float32:
+        dtype = torch.get_default_dtype()  # the repo builds in bf16/fp16 (torch.set_default_dtype)
     return torch.zeros(shape, dtype=dtype) if not dtype.is_floating_point else torch.empty(shape, dtype=dtype)
 
 
@@ -334,6 +371,19 @@ def _build_args(names: list[str], specs: dict[str, Any]) -> dict[str, Any]:
         else:
             kwargs[n] = _make_input(s)
     return kwargs
+
+
+_DATA_DEPENDENT = ("DynamicOutputShapeException", "DataDependentOutputException", "GuardOnDataDependentSymNode",
+                   "UnsupportedOperatorException")
+
+
+def _data_dependent(e: BaseException) -> bool:
+    seen = 0
+    while e is not None and seen < 5:
+        if type(e).__name__ in _DATA_DEPENDENT or "data-dependent" in str(e).lower():
+            return True
+        e, seen = e.__cause__ or e.__context__, seen + 1  # type: ignore[assignment]
+    return False
 
 
 def run_forward(model: Any, fm: Any, names: list[str], specs: dict[str, Any], mod_names: dict[int, str]):
@@ -352,6 +402,7 @@ def run_forward(model: Any, fm: Any, names: list[str], specs: dict[str, Any], mo
         return rec, out, total
     except BaseException as e:
         e.archlens_module = rec.current()  # type: ignore[attr-defined]
+        e.archlens_calls = dict(rec.calls)  # type: ignore[attr-defined]  # what ran before the stop
         raise
     finally:
         rec.remove()
@@ -376,6 +427,9 @@ def trace(ctx: Ctx) -> dict[str, Any]:
     kwargs = decode(req.get("init_kwargs") or {})
     cuda_before = torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
 
+    dd = req.get("default_dtype")
+    if dd and isinstance(getattr(torch, dd, None), torch.dtype):
+        torch.set_default_dtype(getattr(torch, dd))  # mirror the repo's own torch.set_default_dtype(...)
     ctx.progress(20, "building on the meta device")
     with torch.device("meta"):
         model = cls(*args, **kwargs)
@@ -458,6 +512,7 @@ def trace(ctx: Ctx) -> dict[str, Any]:
     first_err: BaseException | None = None
     result = None
     chosen: dict[str, Any] = {}
+    furthest: tuple[int, BaseException, dict[str, Any]] | None = None
     for combo in combos:
         specs = {n: spec for n, (_, spec) in zip(names, combo, strict=True)}
         try:
@@ -466,6 +521,27 @@ def trace(ctx: Ctx) -> dict[str, Any]:
             break
         except Exception as e:  # noqa: BLE001 - try the next candidate
             first_err = first_err or e
+            ran = sum(len(c) for c in getattr(e, "archlens_calls", {}).values())
+            if _data_dependent(e) and (furthest is None or ran > furthest[0]):
+                furthest = (ran, e, specs)
+    if result is None and furthest is not None and furthest[0] > 0:
+        # MoE routing etc.: the inputs were right, the model just branches on tensor *values*.
+        ran, e, specs = furthest
+        err = error_info(e)
+        err["module"] = getattr(e, "archlens_module", None)
+        payload["forward_error"] = err
+        payload["partial_forward"] = True
+        payload["inputs"] = [_spec_json(n, specs[n], sources[n]) for n in names]
+        for name, calls in getattr(e, "archlens_calls", {}).items():
+            if name in modules:
+                modules[name]["calls"] = calls[:64]
+                modules[name]["n_calls"] = len(calls)
+        op = err["message"].split()[0] if err["message"] else err["type"]
+        ctx.warn(f"forward() stopped at {err['module'] or 'a data-dependent op'} ({err['type']}: {op}): the "
+                 "model routes on tensor values (typical of Mixture-of-Experts), which zero-memory tracing "
+                 "cannot predict. Shapes/FLOPs are exact up to that point; parameter counts are exact for "
+                 "the whole model.")
+        return payload
     if result is None:
         err = error_info(first_err) if first_err else {"type": "Error", "message": "no inputs"}
         err["module"] = getattr(first_err, "archlens_module", None)

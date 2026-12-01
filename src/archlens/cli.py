@@ -118,7 +118,7 @@ def _print_summary(result) -> None:
 
 @app.command()
 def inspect(
-    repo_path: Annotated[Path, typer.Argument(exists=True, file_okay=False, help="Repo to analyze.")],
+    repo_path: Annotated[Path, typer.Argument(exists=True, help="Repo folder, or a model .py file to analyze.")],
     entry: Annotated[str | None, typer.Option("--entry", help="model.py:ClassName")] = None,
     weights: Annotated[Path | None, typer.Option("--weights")] = None,
     weights_before: Annotated[Path | None, typer.Option("--weights-before")] = None,
@@ -138,6 +138,16 @@ def inspect(
     if tier not in TIER_CHOICES:
         raise typer.BadParameter(f"--tier must be one of {', '.join(TIER_CHOICES)}")
     _maybe_onboard(tier, not non_interactive and json_out != "-")
+    if repo_path.is_file():
+        from archlens.open_model import OpenModelError, resolve_open
+
+        cls = entry.rpartition(":")[2] if entry else None
+        try:
+            repo_path, entry = resolve_open(str(repo_path), None, cls)
+        except OpenModelError as e:
+            typer.echo(f"error: {e}", err=True)
+            raise typer.Exit(2) from e
+        typer.echo(f"Repo root: {repo_path}   entry: {entry}", err=json_out == "-")
     settings = load_settings(repo_path)
     try:
         result = inspect_repo(repo_path, settings, tier, entry)
@@ -207,7 +217,7 @@ def view() -> None:
 
 @app.command()
 def export(
-    repo_path: Annotated[Path, typer.Argument(exists=True, file_okay=False, help="Repo to analyze.")],
+    repo_path: Annotated[Path, typer.Argument(exists=True, help="Repo folder, or a model .py file to analyze.")],
     output: Annotated[Path, typer.Option("-o", "--output", help="Output file (format from suffix).")],
     preset: Annotated[str, typer.Option("--preset", help="neurips_pastel|okabe_ito|grayscale")] = "",
     fmt: Annotated[str | None, typer.Option("--format", help="pdf|svg|png|tex (default: from -o suffix)")] = None,

@@ -231,12 +231,21 @@ def verify(
             out = _run_t2(t1_new, settings, shadow, python, None, settings.model.tier2_timeout_s)
             timings["tier2"] = round((time.perf_counter() - t0) * 1000, 1)
             base_forward_ok = 2 in base_ir.active_tiers and not any(
-                d.code == "TIER2_FORWARD_FAILED" for d in base_ir.diagnostics)
-            if out.payload is not None and out.payload.forward_ok:
+                d.code in ("TIER2_FORWARD_FAILED", "TIER2_PARTIAL_FORWARD") for d in base_ir.diagnostics)
+            base_partial = any(d.code == "TIER2_PARTIAL_FORWARD" for d in base_ir.diagnostics)
+            if out.payload is not None and out.payload.partial_forward and base_partial:
+                # MoE-style routing stops the zero-memory trace at the same place as before the edit
+                fe = out.payload.forward_error
+                final_ir = merge_tier2(new_ir, out.payload)
+                status3 = "warning"
+                msgs3.append(f"Tier 2 traced forward() up to {fe.module if fe else '?'} (data-dependent routing "
+                             "stops it there, as before the edit); later blocks are checked statically")
+            elif out.payload is not None and out.payload.forward_ok:
                 shape_tier = 2
                 final_ir = merge_tier2(new_ir, out.payload)
                 outs = ", ".join(str(s) for s in out.payload.outputs[:2])
-                msgs3.append(f"Tier 2 traced forward() on the meta device: output {outs}")
+                msgs3.append("Tier 2 traced forward() on the meta device" + (f": output {outs}" if outs else
+                                                                             ": all shapes line up"))
             elif out.payload is not None and base_forward_ok:
                 fe = out.payload.forward_error
                 status3 = "failed"
@@ -253,7 +262,10 @@ def verify(
         else:
             msgs3.append("Tier 1-only mode: static width propagation (configure a torch environment for an "
                          "exact meta-device forward check)")
-        if static_new and status3 != "failed" and shape_tier == 1:
+        exact = shape_tier == 2 or status3 == "failed"  # Tier 2 ran forward(): its verdict is authoritative
+        if exact:
+            static_new = []
+        if static_new and status3 != "failed":
             status3 = "failed"
         if static_new:
             msgs3 += [i.message for i in static_new]

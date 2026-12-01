@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { ArchIR } from "./types/ir";
-import { api, type Meta } from "./api";
+import { api, type Meta, type OpenReq } from "./api";
 
 export type Tab = "inspect" | "paper" | "edit";
 export type SideTab = "node" | "recipe" | "diagnostics" | "git" | "roofline";
@@ -20,6 +20,9 @@ interface State {
   sourceRequest: { file: string; line: number } | null;
   init: () => Promise<void>;
   setProject: (pid: string) => Promise<void>;
+  openOpen: boolean;
+  setOpenOpen: (v: boolean) => void;
+  openModel: (req: OpenReq) => Promise<void>;
   reanalyze: () => Promise<void>;
   setTab: (t: Tab) => void;
   setSideTab: (t: SideTab) => void;
@@ -45,7 +48,7 @@ function writeHash(tab: Tab, project: string | null, sel: string | null = null) 
 export const useStore = create<State>((set, get) => ({
   meta: null, project: null, ir: null, loading: false, error: null,
   tab: readHash().tab ?? "inspect", sideTab: "node", selected: null, collapsed: null,
-  colorBy: "type", sourceRequest: null,
+  colorBy: "type", sourceRequest: null, openOpen: false,
   init: async () => {
     try {
       const meta = await api.meta();
@@ -58,16 +61,25 @@ export const useStore = create<State>((set, get) => ({
     }
   },
   setProject: async (pid) => {
-    set({ project: pid, loading: true, error: null, selected: null, collapsed: null, sourceRequest: null });
+    const switching = pid !== get().project;
+    set({ project: pid, loading: true, error: null, selected: null, collapsed: null, sourceRequest: null,
+      ...(switching ? { ir: null } : {}) }); // never show the previous model's graph under the new name
     try {
       const ir = await api.ir(pid);
+      if (get().project !== pid) return; // user switched again while this one was analyzing
       const sel = readHash().sel;
       const keep = sel && (ir.nodes ?? []).some((n) => n.id === sel) ? sel : null;
       set({ ir, loading: false, selected: keep });
-      if (keep) writeHash(get().tab, pid, keep);
+      writeHash(get().tab, pid, keep);
     } catch (e) {
-      set({ error: String(e), loading: false });
+      if (get().project === pid) set({ error: String(e), loading: false });
     }
+  },
+  setOpenOpen: (openOpen) => set({ openOpen }),
+  openModel: async (req) => {
+    const res = await api.openProject(req); // errors propagate to the dialog
+    set({ meta: await api.meta(), openOpen: false });
+    await get().setProject(res.id);
   },
   reanalyze: async () => {
     const pid = get().project;

@@ -187,3 +187,78 @@ def test_skip_alignment_sweep(make_repo, torch_python):
     nodes = {n.id: n for n in res.ir.nodes}
     # conv3 (rf 3) -> pool2 (rf 4, jump 2) -> conv3 (rf 8)
     assert nodes["down2"].tier2_metrics.receptive_field == 8
+
+
+# ----------------------------------------------------------------------------- real-repo patterns
+SCRIPT_STYLE = {
+    "inference/kernel.py": """
+        import torch
+
+
+        def act(x):
+            return torch.relu(x)
+    """,
+    "inference/model.py": """
+        import torch
+        import torch.nn as nn
+        from kernel import act          # sibling import, as when running `python model.py`
+
+
+        class Expert(nn.Module):
+            def __init__(self, dim):
+                super().__init__()
+                self.w = nn.Linear(dim, dim)
+
+            def forward(self, x):
+                return self.w(x)
+
+
+        class MoE(nn.Module):
+            def __init__(self, dim, n=4):
+                super().__init__()
+                self.gate = nn.Linear(dim, n)
+                self.experts = nn.ModuleList([Expert(dim) for _ in range(n)])
+
+            def forward(self, x):
+                idx = self.gate(x).argmax(-1).flatten()
+                counts = torch.bincount(idx, minlength=len(self.experts)).tolist()
+                y = torch.zeros_like(x)
+                for i, c in enumerate(counts):
+                    if c:
+                        y = y + self.experts[i](x)
+                return y
+
+
+        class Transformer(nn.Module):
+            def __init__(self, vocab=50, dim=16):
+                super().__init__()
+                self.embed = nn.Embedding(vocab, dim)
+                self.proj = nn.Linear(dim, dim)
+                self.moe = MoE(dim)
+
+            def forward(self, tokens):
+                h = act(self.proj(self.embed(tokens)))
+                return self.moe(h)
+    """,
+    "inference/generate.py": """
+        import torch
+        from model import Transformer
+        torch.set_default_dtype(torch.bfloat16)
+        model = Transformer()
+    """,
+}
+
+
+def test_script_style_moe_repo(make_repo, torch_python):
+    """Sibling imports, token inputs, the repo's default dtype and a partial trace at MoE routing."""
+    repo = make_repo(SCRIPT_STYLE) / "inference"
+    res = inspect_repo(repo, _settings(torch_python), "2")
+    assert res.effective_tier == 2, res.banners
+    ir = res.ir
+    nodes = {n.id: n for n in ir.nodes}
+    assert ir.model_meta.total_params == 50 * 16 + (16 * 16 + 16) + (16 * 4 + 4) + 4 * (16 * 16 + 16)
+    codes = {d.code for d in ir.diagnostics}
+    assert "TIER2_PARTIAL_FORWARD" in codes and "TIER2_FORWARD_FAILED" not in codes
+    assert any("bfloat16" in d.message for d in ir.diagnostics if d.code == "TIER2_NOTE")
+    assert nodes["proj"].tier2_metrics.output_shapes == [[2, 16, 16]]  # tokens -> int64 [B, T]
+    assert nodes["embed"].tier2_metrics.input_shapes == [[2, 16]]

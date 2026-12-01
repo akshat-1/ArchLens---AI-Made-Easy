@@ -31,6 +31,7 @@ PKG = Path(str(files("archlens")))
 # Packages (relative to archlens/) that make up the worker runtime. Stdlib + torch only.
 RUNTIME_PACKAGES = ("_wire", "analyzers/tier2_meta")
 RUNTIME_FILES = ("__init__.py", "version.py", "analyzers/__init__.py")
+OFFLINE_VARS = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE")
 WORKERS = {"tier2": "archlens.analyzers.tier2_meta.worker"}
 
 
@@ -127,6 +128,9 @@ def run_worker(
         env["PYTHONDONTWRITEBYTECODE"] = "1"  # never litter __pycache__ in the user's repo
         env["PYTHONUNBUFFERED"] = "1"
         env.pop("PYTHONHOME", None)
+        # Local-first: analysis never downloads models. Already-cached Hub files still load.
+        for k in OFFLINE_VARS:
+            env.setdefault(k, "1")
         t0 = time.perf_counter()
         with open(err_p, "wb") as err_f:
             try:
