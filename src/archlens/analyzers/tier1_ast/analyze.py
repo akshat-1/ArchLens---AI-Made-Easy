@@ -159,6 +159,7 @@ def analyze_tier1(root: Path, entry: str | None = None) -> Tier1Result:
 
     # ---- assemble nodes
     counts = annotate(tree) if tree is not None else {}
+    inst_by_id = {i.id: i for i in tree.walk()} if tree is not None else {}
     nodes: list[Node] = []
     id_by_loc: dict[tuple[str, int], str] = {}
     for d in gb.nodes.values():
@@ -175,6 +176,10 @@ def analyze_tier1(root: Path, entry: str | None = None) -> Tier1Result:
             if d.kind in ("input", "output", "param"):
                 edit = "params_only"
             params, cnt = {}, None
+            if d.kind == "param" and tree is not None:
+                holder = inst_by_id.get(d.parent or "")
+                if holder is not None:
+                    cnt = holder.param_counts.get(d.id.rsplit(".", 1)[-1])
         if d.source_init is not None and d.kind != "op":
             id_by_loc.setdefault((d.source_init.file, d.source_init.line), d.id)
         nodes.append(

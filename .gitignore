@@ -10,3 +10,5 @@ build/
 src/archlens/web_dist/
 node_modules/
 frontend/dist/
+__pycache__/
+*.tsbuildinfo

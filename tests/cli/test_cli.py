@@ -56,7 +56,7 @@ def test_inspect_json_stdout(examples):
 
 
 def test_inspect_summary_and_tier_fallback_banner(examples):
-    res = runner.invoke(app, ["inspect", str(examples / "mini_dit"), "--tier", "2", "--non-interactive"])
+    res = runner.invoke(app, ["inspect", str(examples / "mini_dit"), "--tier", "2", "--non-interactive", "--no-serve"])
     assert res.exit_code == 0, res.output
     assert "MiniDiT" in res.output and "TIER_UNAVAILABLE" in res.output
 

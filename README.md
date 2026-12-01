@@ -3,8 +3,8 @@
 Local-first visual analyzer, profiler, paper-figure generator and bidirectional editor for
 PyTorch architectures.
 
-> **Status: `v0.1-alpha` (Milestone 1).** The Tier 1 static engine, onboarding and the CLI work.
-> The dashboard, paper export, Tier 2–4 workers and the Edit page are planned. See
+> **Status: `v0.1` (Milestone 2).** The Tier 1 static engine, the local dashboard and the Paper
+> Export Studio work. Tier 2–4 workers and the Edit page are planned. See
 > `archlens_ai_agent_specification.md` and `docs/ADR-001.md`.
 
 ## What works today
@@ -33,14 +33,32 @@ PyTorch architectures.
   | `FORWARD_PRINT` | `print()` of a tensor inside `forward()` |
   | `DATA_DEPENDENT_BRANCH` | `if`/`while` on tensor values inside `forward()` |
 
+- **Dashboard** (`archlens inspect <repo>` / `archlens demo`):
+  - **Inspect view.** A collapsible graph with ×N blocks, color-by, click-to-source with
+    `__init__` and `forward()` side by side, and parameter provenance chips.
+  - **Side tabs.** Training recipe with LR curve, diagnostics, and git status/diff.
+- **Paper Export Studio** (dashboard tab, or headless `archlens export`):
+  - **Views.** Macro, module and detailed-op views. Macro view adds a zoom callout that expands one block.
+  - **Look.** A clutter filter, orthogonal routing with outer rails for skip connections, and the
+    `neurips_pastel` / `okabe_ito` / `grayscale` presets with sans or serif type.
+  - **Labels.** Double-click a node to relabel it. Labels are saved to `.archlens.layout.json`;
+    your code is never changed.
+  - **Formats.** Tight-cropped SVG and PDF, PNG at 300 or 600 DPI, and a LaTeX `booktabs` table.
+
 ## Quick start
 
 ```bash
 uv sync                                   # dev env (no torch needed)
 uv run archlens init --non-interactive --tier 1
-uv run archlens inspect examples/buggy_cnn          # summary + diagnostics
-uv run archlens inspect examples/mini_dit --json ir.json
+uv run archlens demo                                 # dashboard with both examples
+uv run archlens inspect examples/buggy_cnn          # analyze + open dashboard
+uv run archlens inspect examples/mini_dit --json ir.json   # headless IR
+uv run archlens export examples/mini_dit -o fig.pdf --preset okabe_ito --level macro
+uv run archlens export examples/mini_dit -o table.tex
 ```
+
+PNG export from the CLI needs the optional renderer, installed with `pip install 'archlens[png]'`.
+The dashboard can also rasterize PNGs in the browser.
 
 To use Tiers 2–4 later, point ArchLens at any interpreter that has torch installed:
 
@@ -51,6 +69,8 @@ uv run archlens config --venv /path/to/venv/bin/python
 ## Development
 
 ```bash
+cd frontend && npm ci && npm run build && cd ..   # builds src/archlens/web_dist (end users never need Node)
+npm --prefix frontend run gen:types                # regenerate TS types from the Pydantic contracts
 uv run pytest            # full suite (CPU only, ~2 s)
 uv run pytest tests/tier1  # the torch-free gate
 uv run ruff check src tests

@@ -124,10 +124,13 @@ def inspect(
     weights_before: Annotated[Path | None, typer.Option("--weights-before")] = None,
     tier: Annotated[str, typer.Option("--tier", help="auto|1|2|3|4")] = "auto",
     port: Annotated[int, typer.Option("--port")] = 8765,
-    json_out: Annotated[str | None, typer.Option("--json", help="Write IR JSON to PATH ('-' = stdout).")] = None,
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    json_out: Annotated[str | None, typer.Option("--json", help="Write IR JSON to PATH ('-' = stdout) and exit.")] = None,
+    no_browser: Annotated[bool, typer.Option("--no-browser", help="Do not open a browser tab.")] = False,
+    no_serve: Annotated[bool, typer.Option("--no-serve", help="Print the summary only.")] = False,
     non_interactive: Annotated[bool, typer.Option("--non-interactive")] = False,
 ) -> None:
-    """Analyze a repo (dashboard arrives in v0.1; use --json for headless output)."""
+    """Analyze a repo and open the local dashboard (use --json for headless output)."""
     from archlens.analyzers.orchestrator import inspect_repo
     from archlens.analyzers.tier1_ast.analyze import EntryNotFound
     from archlens.config import load_settings
@@ -149,9 +152,15 @@ def inspect(
         Path(json_out).write_text(payload, encoding="utf-8")
         typer.echo(f"Wrote {json_out}")
     _print_summary(result)
-    if not json_out:
-        typer.echo("\n(The interactive dashboard ships in v0.1; pass --json PATH for the full IR.)")
-    del weights, weights_before, port
+    del weights, weights_before
+    if json_out or no_serve:
+        return
+    from archlens.server import make_state, serve
+
+    state = make_state([repo_path], tier, entry)
+    proj = next(iter(state.projects.values()))
+    proj.ir, proj.banners = result.ir, result.banners
+    serve(state, host, port, open_browser=not no_browser)
 
 
 # --------------------------------------------------------------------- schema
@@ -195,22 +204,86 @@ def view() -> None:
     _later("view", "v1.0")
 
 
-@app.command(hidden=True)
-def export() -> None:
-    """Paper figure/table export (v0.1)."""
-    _later("export", "v0.1")
+@app.command()
+def export(
+    repo_path: Annotated[Path, typer.Argument(exists=True, file_okay=False, help="Repo to analyze.")],
+    output: Annotated[Path, typer.Option("-o", "--output", help="Output file (format from suffix).")],
+    preset: Annotated[str, typer.Option("--preset", help="neurips_pastel|okabe_ito|grayscale")] = "",
+    fmt: Annotated[str | None, typer.Option("--format", help="pdf|svg|png|tex (default: from -o suffix)")] = None,
+    level: Annotated[str, typer.Option("--level", help="macro|module|op")] = "macro",
+    font: Annotated[str, typer.Option("--font", help="sans|serif")] = "sans",
+    direction: Annotated[str, typer.Option("--direction", help="TB|LR")] = "TB",
+    zoom: Annotated[str | None, typer.Option("--zoom", help="node id to expand in a callout ('auto', 'none')")] = "auto",
+    show_clutter: Annotated[bool, typer.Option("--show-clutter", help="Keep Dropout/Identity/Reshape nodes.")] = False,
+    show_shapes: Annotated[bool, typer.Option("--shapes", help="Label edges with tensor shapes (Tier 2).")] = False,
+    dpi: Annotated[int, typer.Option("--dpi", help="PNG resolution (300 or 600).")] = 300,
+    entry: Annotated[str | None, typer.Option("--entry")] = None,
+) -> None:
+    """Headless research-paper figure / table export."""
+    from archlens.analyzers.orchestrator import inspect_repo
+    from archlens.config import load_settings
+    from archlens.exporter.api import export as do_export
+    from archlens.exporter.overrides import load_overrides
+    from archlens.exporter.paper_png import PngUnavailable
+    from archlens.exporter.scene import ExportSettings
+
+    fmt = (fmt or output.suffix.lstrip(".")).lower()
+    if fmt not in ("pdf", "svg", "png", "tex"):
+        raise typer.BadParameter("--format must be pdf, svg, png or tex")
+    if level not in ("macro", "module", "op") or font not in ("sans", "serif") or direction not in ("TB", "LR"):
+        raise typer.BadParameter("invalid --level/--font/--direction")
+    settings = load_settings(repo_path)
+    theme = preset or settings.defaults.paper_theme
+    result = inspect_repo(repo_path, settings, "1", entry)
+    ov = load_overrides(repo_path)
+    st = ExportSettings(level=level, theme=theme, font=font, direction=direction,
+                        show_clutter=show_clutter, show_shapes=show_shapes,
+                        zoom=None if zoom in (None, "none") else zoom)
+    try:
+        res = do_export(result.ir, st, fmt, ov.labels, ov.hidden, dpi)  # type: ignore[arg-type]
+    except PngUnavailable as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(2) from e
+    except ValueError as e:
+        raise typer.BadParameter(str(e)) from e
+    output.write_bytes(res.data)
+    size = f" ({res.width:.0f}x{res.height:.0f} pt)" if res.width else ""
+    typer.echo(f"Wrote {output}{size}")
+
+
+def examples_dir() -> Path:
+    from importlib.resources import files
+
+    bundled = Path(str(files("archlens"))) / "examples"
+    if bundled.is_dir():
+        return bundled
+    return Path(__file__).resolve().parents[2] / "examples"
+
+
+@app.command()
+def demo(
+    port: Annotated[int, typer.Option("--port")] = 8765,
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
+) -> None:
+    """Open the dashboard preloaded with the bundled example repos."""
+    from archlens.server import make_state, serve
+
+    ex = examples_dir()
+    roots = [ex / name for name in ("mini_dit", "buggy_cnn") if (ex / name).is_dir()]
+    if not roots:
+        typer.echo(f"error: bundled examples not found at {ex}", err=True)
+        raise typer.Exit(2)
+    state = make_state(roots, "1", read_only=True)
+    for p in state.projects.values():
+        p.analyze()
+    serve(state, host, port, open_browser=not no_browser)
 
 
 @app.command("ci-diff", hidden=True)
 def ci_diff() -> None:
     """Architecture diff for PR comments (v1.0)."""
     _later("ci-diff", "v1.0")
-
-
-@app.command(hidden=True)
-def demo() -> None:
-    """Dashboard preloaded with examples (v0.1)."""
-    _later("demo", "v0.1")
 
 
 def main() -> None:

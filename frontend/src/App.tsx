@@ -1,0 +1,50 @@
+import { useEffect } from "react";
+import { useStore, type Tab } from "./store";
+import { Inspect } from "./views/Inspect";
+import { PaperStudio } from "./views/PaperStudio";
+
+export function App() {
+  const { meta, ir, project, loading, error, tab } = useStore();
+  const init = useStore((s) => s.init);
+  const setProject = useStore((s) => s.setProject);
+  const setTab = useStore((s) => s.setTab);
+  const reanalyze = useStore((s) => s.reanalyze);
+  useEffect(() => { init(); }, [init]);
+
+  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit (v0.2)", false]];
+  const diags = ir?.diagnostics ?? [];
+  const nErr = diags.filter((d) => d.severity === "error").length;
+  const nWarn = diags.filter((d) => d.severity === "warning").length;
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand"><span className="brand-mark" />ArchLens</div>
+        {meta && meta.projects.length > 1 ? (
+          <select className="select" value={project ?? ""} onChange={(e) => setProject(e.target.value)} aria-label="Project">
+            {meta.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        ) : meta?.projects[0] && <span className="badge">{meta.projects[0].name}</span>}
+        <nav className="tabs">
+          {tabs.map(([id, label, enabled]) => (
+            <button key={id} className={tab === id ? "active" : ""} disabled={!enabled} onClick={() => setTab(id)}
+              title={enabled ? undefined : "Bidirectional Edit Mode arrives in v0.2"}>{label}</button>
+          ))}
+        </nav>
+        <span className="spacer" />
+        {ir?.model_meta && <span className="badge">{ir.model_meta.class_name as string}</span>}
+        {ir && <span className="badge accent">Tier {(ir.active_tiers as number[] ?? [1]).join("+")}</span>}
+        {nErr > 0 && <span className="badge error">{nErr} error{nErr > 1 ? "s" : ""}</span>}
+        {nWarn > 0 && <span className="badge warning">{nWarn} warning{nWarn > 1 ? "s" : ""}</span>}
+        {meta?.read_only && <span className="badge" title="Demo session: files are not modified">read-only</span>}
+        <button className="btn" onClick={reanalyze} disabled={loading || !project}>{loading ? "Analyzing…" : "Re-analyze"}</button>
+        <span className="badge">v{meta?.version}</span>
+      </header>
+      <main style={{ minHeight: 0, display: "grid" }}>
+        {error ? <div className="centered"><div className="err">{error}</div></div>
+          : !ir ? <div className="centered">{loading ? "Analyzing…" : "Loading…"}</div>
+          : tab === "paper" ? <PaperStudio ir={ir} /> : <Inspect ir={ir} />}
+      </main>
+    </div>
+  );
+}
