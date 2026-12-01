@@ -37,7 +37,26 @@ function Fit({ token, focus }: { token: number; focus: string | null }) {
   return null;
 }
 
-export function GraphCanvas({ ir }: { ir: ArchIR }) {
+/** Edit-mode overlay: decorations + interactions layered on the shared canvas. */
+export interface EditDeco {
+  badEdges: Set<string>; // IR edge ids
+  badNodes: Set<string>;
+  changed: Map<string, "added" | "modified">;
+  pickedEdge: string | null; // visible (aggregated) edge id
+  onEdgeClick: (visId: string, irEdges: string[]) => void;
+  onDropOnEdge: (visId: string, irEdges: string[], payload: string) => void;
+}
+
+function edgeUnder(x: number, y: number): string | null {
+  for (const el of document.elementsFromPoint(x, y)) {
+    const g = (el as Element).closest?.(".react-flow__edge");
+    const id = g?.getAttribute("data-id");
+    if (id) return id;
+  }
+  return null;
+}
+
+export function GraphCanvas({ ir, edit }: { ir: ArchIR; edit?: EditDeco }) {
   const ix = useMemo(() => indexIR(ir), [ir]);
   const defaults = useMemo(() => defaultCollapsed(ix), [ix]);
   const collapsedState = useStore((s) => s.collapsed);
@@ -45,8 +64,12 @@ export function GraphCanvas({ ir }: { ir: ArchIR }) {
   const toggleCollapsed = useStore((s) => s.toggleCollapsed);
   const select = useStore((s) => s.select);
   const selected = useStore((s) => s.selected);
-  const colorBy = useStore((s) => s.colorBy);
+  const wantColor = useStore((s) => s.colorBy);
   const setColorBy = useStore((s) => s.setColorBy);
+  const tiersHere = new Set((ir.active_tiers as number[] | undefined) ?? [1]);
+  // A mode whose tier is missing in this graph (e.g. the static Edit draft) falls back to layer type.
+  const colorBy = (COLOR_MODES.find((m) => m.id === wantColor)?.tier ?? 1) > 1
+    && !tiersHere.has(COLOR_MODES.find((m) => m.id === wantColor)!.tier) ? "type" : wantColor;
   const setAll = (mode: "expand" | "collapse") => useStore.setState({ collapsed: mode === "expand" ? new Set() : collapsibleIds(ix) });
   const [direction, setDirection] = useState<"DOWN" | "RIGHT">("DOWN");
   const [graph, setGraph] = useState<{ nodes: Node<VisNodeData>[]; edges: Edge[] } | null>(null);
@@ -67,12 +90,26 @@ export function GraphCanvas({ ir }: { ir: ArchIR }) {
     return vals.length ? [Math.min(...vals), Math.max(...vals)] : null;
   }, [ir, colorBy]);
 
-  const nodes = useMemo(() => graph?.nodes.map((n) => ({ ...n, selected: n.id === selected })) ?? [], [graph, selected]);
-  const edges = useMemo(() => graph?.edges.map((e) => ({ ...e, markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color: (e.data as { skip?: boolean })?.skip ? "var(--skip)" : "var(--edge)" } })) ?? [], [graph]);
+  const [dropEdge, setDropEdge] = useState<string | null>(null);
+  const nodes = useMemo(() => graph?.nodes.map((n) => {
+    if (!edit) return { ...n, selected: n.id === selected };
+    const inner = [...(edit.changed.keys())].filter((c) => c === n.id || c.startsWith(n.id + ".") || c.startsWith(n.id + "@"));
+    const change = edit.changed.get(n.id) ?? (n.data.collapsed && inner.length ? "modified" : undefined);
+    const bad = edit.badNodes.has(n.id) || (n.data.collapsed && [...edit.badNodes].some((b) => b.startsWith(n.id + ".")));
+    return { ...n, selected: n.id === selected, data: { ...n.data, change, bad } };
+  }) ?? [], [graph, selected, edit]);
+  const edges = useMemo(() => graph?.edges.map((e) => {
+    const d = e.data as { skip?: boolean; irEdges?: string[] };
+    const bad = !!edit && (d.irEdges ?? []).some((x) => edit.badEdges.has(x));
+    const picked = !!edit && edit.pickedEdge === e.id;
+    const color = bad ? "var(--error)" : picked || dropEdge === e.id ? "var(--accent)" : d.skip ? "var(--skip)" : "var(--edge)";
+    return { ...e, data: { ...d, bad, picked, drop: dropEdge === e.id }, markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color } };
+  }) ?? [], [graph, edit, dropEdge]);
+  const irEdgesOf = (visId: string) => ((graph?.edges.find((e) => e.id === visId)?.data as { irEdges?: string[] } | undefined)?.irEdges ?? []);
   const mode = COLOR_MODES.find((m) => m.id === colorBy)!;
 
   return (
-    <GraphContext.Provider value={{ range, toggle: (id) => toggleCollapsed(id, defaults), direction }}>
+    <GraphContext.Provider value={{ range, toggle: (id) => toggleCollapsed(id, defaults), direction, editing: !!edit, colorBy }}>
       <div className="canvas">
         <div className="toolbar">
           <label className="legend">Color by
@@ -100,9 +137,29 @@ export function GraphCanvas({ ir }: { ir: ArchIR }) {
               <span><i className="swatch" style={{ background: "color-mix(in srgb, var(--ok) 14%, var(--panel))" }} />clean</span>
             </span>
           )}
-          {mode.tier > 1 && range && <span className="legend">{range[0].toPrecision(3)} → {range[1].toPrecision(3)}</span>}
+          {mode.tier > 1 && mode.id !== "bound" && range && <span className="legend">{range[0].toPrecision(3)} → {range[1].toPrecision(3)}</span>}
+          {colorBy === "bound" && (
+            <span className="legend">
+              <span><i className="swatch" style={{ background: "var(--c-attention)" }} />compute-bound</span>
+              <span><i className="swatch" style={{ background: "var(--c-linear)" }} />memory-bound</span>
+            </span>
+          )}
         </div>
-        <div className="rf-wrap">
+        <div className="rf-wrap"
+          onDragOver={edit ? (ev) => {
+            if (!ev.dataTransfer.types.includes("application/x-archlens-block")) return;
+            ev.preventDefault(); ev.dataTransfer.dropEffect = "copy";
+            const id = edgeUnder(ev.clientX, ev.clientY);
+            if (id !== dropEdge) setDropEdge(id);
+          } : undefined}
+          onDragLeave={edit ? () => setDropEdge(null) : undefined}
+          onDrop={edit ? (ev) => {
+            ev.preventDefault();
+            const id = edgeUnder(ev.clientX, ev.clientY);
+            setDropEdge(null);
+            const payload = ev.dataTransfer.getData("application/x-archlens-block");
+            if (id && payload) edit.onDropOnEdge(id, irEdgesOf(id), payload);
+          } : undefined}>
         {err && <div className="banner">Layout failed: {err}</div>}
         <ReactFlowProvider>
           <ReactFlow
@@ -110,10 +167,11 @@ export function GraphCanvas({ ir }: { ir: ArchIR }) {
             onNodeClick={(_, n) => select(n.id)}
             onNodeDoubleClick={(_, n) => { if ((n.data as VisNodeData).isGroup || (n.data as VisNodeData).collapsed) toggleCollapsed(n.id, defaults); }}
             onPaneClick={() => select(null)}
+            onEdgeClick={edit ? (_, e) => edit.onEdgeClick(e.id, irEdgesOf(e.id)) : undefined}
             minZoom={0.05} maxZoom={2.5} proOptions={{ hideAttribution: true }}
             nodesDraggable={false} nodesConnectable={false} elementsSelectable
           >
-            <Fit token={layoutToken} focus={selected} />
+            <Fit token={edit ? Math.min(layoutToken, 1) : layoutToken} focus={edit ? null : selected} />
             <Background gap={20} size={1} color="var(--border)" />
             <Controls showInteractive={false} />
             <MiniMap pannable zoomable nodeColor={() => "var(--border-strong)"} maskColor="color-mix(in srgb, var(--bg) 60%, transparent)" />

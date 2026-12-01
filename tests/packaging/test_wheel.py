@@ -34,6 +34,8 @@ def test_wheel_installs_and_demo_serves_dashboard(tmp_path):
     assert "archlens/web_dist/index.html" in names
     assert any(n.startswith("archlens/web_dist/assets/") and n.endswith(".js") for n in names)
     assert "archlens/examples/mini_dit/model.py" in names
+    assert "archlens/data/hardware.toml" in names  # roofline table
+    assert "archlens/analyzers/tier2_meta/worker.py" in names and "archlens/_wire/protocol.py" in names
 
     venv = tmp_path / "venv"
     subprocess.run(["uv", "venv", "-q", "--python", f"{sys.version_info.major}.{sys.version_info.minor}", str(venv)], check=True)
@@ -61,6 +63,13 @@ def test_wheel_installs_and_demo_serves_dashboard(tmp_path):
         assert meta["frontend_built"] and meta["read_only"]
         ir = json.loads(urllib.request.urlopen(base + "/api/projects/mini-dit/ir", timeout=10).read())
         assert ir["model_meta"]["class_name"] == "MiniDiT"
+        # The editor works from the installed wheel (read-only demo: verify yes, apply no).
+        patch = {"base_repo_hash": ir["repo_hash"], "operations": [
+            {"op": "UPDATE_PARAM", "node_id": "blocks.0.norm1", "param": "eps", "value": 1e-5}]}
+        req = urllib.request.Request(base + "/api/projects/mini-dit/edit/verify?quick=true",
+                                     data=json.dumps(patch).encode(), headers={"Content-Type": "application/json"})
+        rep = json.loads(urllib.request.urlopen(req, timeout=30).read())["report"]
+        assert rep["ok"] and "eps=1e-5" in rep["diffs"][0]["unified_diff"]
     finally:
         proc.terminate()
         proc.wait(timeout=10)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from pydantic import BaseModel, Field
 from archlens.analyzers.orchestrator import inspect_repo
 from archlens.config import Settings, load_settings
 from archlens.exporter.overrides import LayoutOverrides, load_overrides, save_overrides
+from archlens.ir.patch_schema import EditPatch
 from archlens.ir.schema import ArchIR
 from archlens.version import __version__
 
@@ -34,15 +36,43 @@ class Project:
     settings: Settings | None = None
     ir: ArchIR | None = None
     banners: list[str] = field(default_factory=list)
+    effective_tier: int = 1
+    worker_python: str | None = None
+    read_only: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
+    verified: dict[str, Any] = field(default_factory=dict)  # patch digest -> VerifyResult (full runs)
+
+    def cfg(self) -> Settings:
+        return self.settings or load_settings(self.root)
+
+    def adopt(self, res: Any) -> None:
+        """Take over an analysis done elsewhere (e.g. by the CLI before serving)."""
+        self.ir, self.banners = res.ir, res.banners
+        self.effective_tier, self.worker_python = res.effective_tier, res.worker_python
 
     def analyze(self, force: bool = False) -> ArchIR:
         with self.lock:
             if self.ir is None or force:
-                settings = self.settings or load_settings(self.root)
-                res = inspect_repo(self.root, settings, self.tier, self.entry)
+                res = inspect_repo(self.root, self.cfg(), self.tier, self.entry, cache=not self.read_only)
                 self.ir, self.banners = res.ir, res.banners
+                self.effective_tier, self.worker_python = res.effective_tier, res.worker_python
             return self.ir
+
+
+def _digest(patch: EditPatch) -> str:
+    return hashlib.sha256(patch.model_dump_json().encode()).hexdigest()
+
+
+def _verify_payload(res: Any) -> dict[str, Any]:
+    return {
+        "report": res.report.model_dump(mode="json"),
+        "ir": res.ir.model_dump(mode="json") if res.ir is not None else None,
+        "shape_issues": [{"edge_id": i.edge_id, "node_id": i.node_id, "message": i.message, "param": i.param,
+                          "expected": i.expected, "received": i.received} for i in res.shape_issues],
+        "notes": res.notes,
+        "shape_tier": res.shape_tier,
+        "timings_ms": res.timings_ms,
+    }
 
 
 @dataclass
@@ -119,7 +149,8 @@ def create_app(state: AppState) -> FastAPI:
         return {
             "version": __version__,
             "read_only": state.read_only,
-            "projects": [{"id": p.id, "name": p.name} for p in state.projects.values()],
+            "projects": [{"id": p.id, "name": p.name, "tier": p.effective_tier if p.ir is not None else None}
+                         for p in state.projects.values()],
             "frontend_built": (WEB_DIST / "index.html").is_file(),
         }
 
@@ -194,6 +225,89 @@ def create_app(state: AppState) -> FastAPI:
         save_overrides(state.get(pid).root, ov)
         return ov.model_dump()
 
+    # ------------------------------------------------------------ Tier 2 extras
+    @app.get("/api/projects/{pid}/roofline")
+    def get_roofline(pid: str, hardware: str | None = None, batch: int | None = Query(None, ge=1, le=65536),
+                     precision: Literal["half", "fp32"] = "half") -> dict[str, Any]:
+        from archlens.analyzers.roofline import roofline
+
+        p = state.get(pid)
+        ir = p.analyze()
+        if 2 not in ir.active_tiers:
+            raise HTTPException(409, "the roofline needs Tier 2 shapes and FLOPs (configure a torch environment)")
+        return roofline(ir, hardware or p.cfg().defaults.hardware, batch, precision)
+
+    # ------------------------------------------------------------ edit page
+    @app.get("/api/projects/{pid}/edit/palette")
+    def get_palette(pid: str) -> dict[str, Any]:
+        from archlens.editor.palette import palette
+
+        return palette(state.get(pid).analyze())
+
+    def _verify(p: Project, patch: EditPatch, quick: bool):
+        from archlens.editor.verifier import verify
+
+        base = p.analyze()
+        shadow_parent = None if p.read_only else p.root / ".archlens" / "shadow"
+        if shadow_parent is not None:
+            from archlens.jobs.cache import ensure_state_dir
+
+            ensure_state_dir(p.root)
+        return verify(p.root, patch, p.cfg(), base_ir=base, python=p.worker_python,
+                      run_tier2=not quick, shadow_parent=shadow_parent, entry=p.entry)
+
+    @app.post("/api/projects/{pid}/edit/verify")
+    def edit_verify(pid: str, patch: EditPatch, quick: bool = False) -> dict[str, Any]:
+        p = state.get(pid)
+        res = _verify(p, patch, quick)
+        if not quick and res.report.ok:
+            p.verified = {_digest(patch): res}  # keep only the latest full verification
+        return _verify_payload(res)
+
+    @app.post("/api/projects/{pid}/edit/apply")
+    def edit_apply(pid: str, patch: EditPatch) -> JSONResponse:
+        from archlens.editor import EditError
+        from archlens.editor.verifier import StaleBaseError, apply_patch
+
+        if state.read_only:
+            raise HTTPException(403, "read-only session")
+        p = state.get(pid)
+        res = p.verified.pop(_digest(patch), None) or _verify(p, patch, quick=False)
+        if not res.report.ok:
+            return JSONResponse({"applied": False, **_verify_payload(res)}, status_code=422)
+        try:
+            entry = apply_patch(p.root, res, patch)
+        except StaleBaseError as e:
+            raise HTTPException(409, str(e)) from e
+        except EditError as e:
+            raise HTTPException(422, str(e)) from e
+        ir = p.analyze(force=True)
+        return JSONResponse({"applied": True, "history_id": entry.id, "report": res.report.model_dump(mode="json"),
+                             "ir": ir.model_dump(mode="json")})
+
+    @app.post("/api/projects/{pid}/edit/revert")
+    def edit_revert(pid: str, force: bool = False) -> dict[str, Any]:
+        from archlens.editor import EditError
+        from archlens.editor.history import StaleFileError, revert_last
+
+        if state.read_only:
+            raise HTTPException(403, "read-only session")
+        p = state.get(pid)
+        try:
+            e = revert_last(p.root, force=force)
+        except StaleFileError as err:
+            raise HTTPException(409, str(err)) from err
+        except EditError as err:
+            raise HTTPException(404, str(err)) from err
+        ir = p.analyze(force=True)
+        return {"reverted": e.id, "files": [f["file"] for f in e.manifest["files"]], "ir": ir.model_dump(mode="json")}
+
+    @app.get("/api/projects/{pid}/edit/history")
+    def edit_history(pid: str) -> list[dict[str, Any]]:
+        from archlens.editor.history import entries
+
+        return [{**e.manifest, "files": [f["file"] for f in e.manifest["files"]]} for e in entries(state.get(pid).root)][:50]
+
     # ------------------------------------------------------------ frontend
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str):
@@ -233,7 +347,7 @@ def make_state(roots: list[Path], tier: str = "auto", entry: str | None = None, 
     for r in roots:
         r = Path(r).resolve()
         pid = project_id(r.name, set(projects))
-        projects[pid] = Project(pid, r.name, r, tier, entry)
+        projects[pid] = Project(pid, r.name, r, tier, entry, read_only=read_only)
     return AppState(projects, read_only)
 
 

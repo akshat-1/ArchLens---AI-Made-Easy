@@ -3,9 +3,9 @@
 Local-first visual analyzer, profiler, paper-figure generator and bidirectional editor for
 PyTorch architectures.
 
-> **Status: `v0.1` (Milestone 2).** The Tier 1 static engine, the local dashboard and the Paper
-> Export Studio work. Tier 2–4 workers and the Edit page are planned. See
-> `archlens_ai_agent_specification.md` and `docs/ADR-001.md`.
+> **Status: `v0.2` (Milestone 3).** The Tier 1 static engine, Tier 2 zero-compute tracing, the
+> local dashboard, the Paper Export Studio and the bidirectional Edit page work. Tiers 3–4
+> (weights, profiling) are planned. See `archlens_ai_agent_specification.md` and `docs/ADR-001.md`.
 
 ## What works today
 
@@ -45,6 +45,31 @@ PyTorch architectures.
     your code is never changed.
   - **Formats.** Tight-cropped SVG and PDF, PNG at 300 or 600 DPI, and a LaTeX `booktabs` table.
 
+- **Tier 2: exact shapes without using memory** (needs a Python with torch; see below).
+  - Builds your model on PyTorch's `meta` device and runs `forward()` on FakeTensors. No real
+    weights or activations are ever allocated, on CPU or GPU.
+  - Adds exact parameter counts, per-layer input/output shapes, FLOPs, activation memory and the
+    receptive field. Loops over `nn.ModuleList`s are unrolled exactly.
+  - An input-size sweep catches encoder–decoder skip misalignment (e.g. a U-Net that breaks at 65 px).
+  - **Roofline tab:** pick a GPU (RTX 3060/4090, V100, A100, H100, Jetson Orin, Apple M3 Max) and a
+    batch size to see which blocks are compute- vs memory-bound and how much memory activation
+    checkpointing would save.
+  - If the worker cannot run (no torch, or your repo imports a package that is missing), you still
+    get the full Tier 1 graph plus a banner saying exactly what to install.
+- **Edit page** (dashboard tab):
+  - Drag a layer, template (Residual, Pre-Norm Transformer, SwiGLU, Conv-Norm-Act, SE) or one of
+    your own modules onto an edge; the upstream width is filled in for you.
+  - Edit parameters with their provenance in view. For a value that comes from a config file,
+    choose *update the config globally* or *detach and hardcode it here*.
+  - Delete (with bypass) and reorder blocks, with undo/redo. Mismatched widths turn the wire red,
+    and **Auto-Propagate Dimensions** fixes them.
+  - **Verify & Save** runs 5 checks on a shadow copy (rules such as `embed_dim % num_heads`,
+    patch + re-analysis, a Tier 2 forward shape check, an optional benchmark slot, and a diff with a
+    git-dirty warning). Only then is anything written, atomically, with a snapshot for one-click
+    **Revert last edit**.
+  - Changes are surgical (LibCST + ruamel.yaml): comments, formatting and untouched code stay
+    byte-for-byte identical. Template classes go inside `# archlens:managed:start/end` regions.
+
 ## Quick start
 
 ```bash
@@ -60,20 +85,41 @@ uv run archlens export examples/mini_dit -o table.tex
 PNG export from the CLI needs the optional renderer, installed with `pip install 'archlens[png]'`.
 The dashboard can also rasterize PNGs in the browser.
 
-To use Tiers 2–4 later, point ArchLens at any interpreter that has torch installed:
+To use Tier 2 (and Tiers 3–4 later), point ArchLens at any interpreter that has torch installed.
+ArchLens never installs anything into it: it runs a small stdlib-only worker there.
 
 ```bash
 uv run archlens config --venv /path/to/venv/bin/python
+uv run archlens inspect path/to/repo --tier 2
 ```
+
+If ArchLens cannot guess your model's inputs, or your model takes a dict/batch, tell it in the
+repo's `.archlens.toml`:
+
+```toml
+[model]
+input_shapes = { x = [2, 3, 224, 224] }                 # or nested: { "batch.images" = [2, 3, 224, 224] }
+input_dtypes = { tokens = "int64" }
+init_kwargs  = { num_classes = 10 }                     # constructor args static analysis missed
+sweep_sizes  = [225, 256]                               # extra spatial sizes to test
+```
+
+ArchLens keeps its local state (Tier 2 cache, edit history) in `<repo>/.archlens/`, which contains
+its own `.gitignore`.
 
 ## Development
 
 ```bash
 cd frontend && npm ci && npm run build && cd ..   # builds src/archlens/web_dist (end users never need Node)
 npm --prefix frontend run gen:types                # regenerate TS types from the Pydantic contracts
-uv run pytest            # full suite (CPU only, ~2 s)
+uv run pytest            # full suite (CPU only, a few seconds)
 uv run pytest tests/tier1  # the torch-free gate
 uv run ruff check src tests
 ```
 
-Tests marked `torch` run against the interpreter in `ARCHLENS_TEST_WORKER_PYTHON`, and are skipped when it isn't set.
+Tests marked `torch` run against the interpreter in `ARCHLENS_TEST_WORKER_PYTHON`, and are skipped
+when it isn't set:
+
+```bash
+ARCHLENS_TEST_WORKER_PYTHON=/path/to/torch/python uv run pytest tests/tier2
+```

@@ -3,8 +3,8 @@ import type { ArchIR } from "./types/ir";
 import { api, type Meta } from "./api";
 
 export type Tab = "inspect" | "paper" | "edit";
-export type SideTab = "node" | "recipe" | "diagnostics" | "git";
-export type ColorBy = "type" | "health" | "latency" | "vram" | "weight_norm" | "grad" | "drift";
+export type SideTab = "node" | "recipe" | "diagnostics" | "git" | "roofline";
+export type ColorBy = "type" | "health" | "flops" | "params" | "act_mem" | "bound" | "latency" | "vram" | "weight_norm" | "grad" | "drift";
 
 interface State {
   meta: Meta | null;

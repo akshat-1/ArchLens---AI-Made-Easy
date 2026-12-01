@@ -40,6 +40,7 @@ class DefaultsCfg(_Section):
     device: Literal["auto", "cuda", "mps", "cpu", "rocm"] = "auto"
     paper_theme: Literal["neurips_pastel", "okabe_ito", "grayscale"] = "neurips_pastel"
     cache_dir: str = ".archlens/cache"
+    hardware: str = "a100"  # roofline target (see archlens/data/hardware.toml)
 
 
 class ModelCfg(_Section):
@@ -47,7 +48,10 @@ class ModelCfg(_Section):
 
     entry: str | None = None  # "model.py:ClassName"
     init_kwargs: dict[str, Any] = Field(default_factory=dict)
-    input_shapes: dict[str, list[int]] = Field(default_factory=dict)
+    input_shapes: dict[str, list[int]] = Field(default_factory=dict)  # "x" or nested "batch.images"
+    input_dtypes: dict[str, str] = Field(default_factory=dict)  # e.g. {"tokens": "int64"}
+    sweep_sizes: list[int] | None = None  # extra spatial sizes for the Tier 2 alignment sweep
+    tier2_timeout_s: float = 180.0
 
 
 class Settings(_Section):

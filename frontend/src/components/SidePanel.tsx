@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type GitInfo } from "../api";
+import { api, type GitInfo, type Roofline } from "../api";
 import { useStore, type SideTab } from "../store";
 import type { ArchIR, Diagnostic, IRNode, ParamValue } from "../types/ir";
 import { LrChart } from "./LrChart";
@@ -69,6 +69,7 @@ function NodeTab({ ir }: { ir: ArchIR }) {
         </div>
       </div>
       {node.class_ref && <div className="section"><h3>Class</h3><code>{node.class_ref as string}</code></div>}
+      {node.tier2_metrics && <Tier2Box m={node.tier2_metrics as Record<string, unknown>} />}
       <div className="section"><h3>Parameters</h3><ParamTable params={(node.params_spec ?? {}) as Record<string, ParamValue>} /></div>
       <div className="section">
         <h3>Source</h3>
@@ -79,6 +80,89 @@ function NodeTab({ ir }: { ir: ArchIR }) {
         </div>
       </div>
       {diags.length > 0 && <div className="section"><h3>Diagnostics</h3>{diags.map((d) => <DiagCard key={d.id} d={d} />)}</div>}
+    </>
+  );
+}
+
+const shp = (v: unknown) => Array.isArray(v) ? (v as unknown[][]).map((x) => `[${x.join("×")}]`).join(" ") : "—";
+const bytes = (b?: number | null) => b == null ? "—" : b >= 1 << 30 ? `${(b / (1 << 30)).toFixed(2)} GB` : b >= 1 << 20 ? `${(b / (1 << 20)).toFixed(1)} MB` : `${(b / 1024).toFixed(1)} KB`;
+
+function Tier2Box({ m }: { m: Record<string, unknown> }) {
+  return (
+    <div className="section">
+      <h3>Tier 2 (meta-device trace)</h3>
+      <div className="kv">
+        <span className="k">params</span><span className="v">{human(m.param_count as number)}{m.trainable === false ? " (frozen)" : ""}</span>
+        <span className="k">FLOPs</span><span className="v">{human(m.flops as number)}</span>
+        <span className="k">in</span><span className="v mono">{shp(m.input_shapes)}</span>
+        <span className="k">out</span><span className="v mono">{shp(m.output_shapes)}</span>
+        <span className="k">activations</span><span className="v">{bytes(m.activation_bytes_fp16 as number)} (fp16)</span>
+        {m.receptive_field != null && <><span className="k">receptive field</span><span className="v">{m.receptive_field as number}px</span></>}
+        {m.bound != null && <><span className="k">roofline</span><span className="v"><span className={`bound ${m.bound as string}`}>{m.bound as string}-bound</span></span></>}
+      </div>
+    </div>
+  );
+}
+
+function RooflineTab({ ir }: { ir: ArchIR }) {
+  const project = useStore((s) => s.project);
+  const select = useStore((s) => s.select);
+  const [hw, setHw] = useState<string | undefined>(undefined);
+  const [batch, setBatch] = useState<number | undefined>(undefined);
+  const [r, setR] = useState<Roofline | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [ckpt, setCkpt] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (!project) return;
+    api.roofline(project, hw, batch).then((x) => { setR(x); setErr(null); }).catch((e) => setErr(String(e)));
+  }, [project, hw, batch, ir]);
+  if (err) return <div className="empty">{err.includes("Tier 2") ? "The roofline needs Tier 2 (meta-device tracing). Configure a torch environment with `archlens config --venv …`." : err}</div>;
+  if (!r) return <div className="empty">Loading…</div>;
+  const top = [...r.blocks].sort((a, b) => b.est_us - a.est_us).slice(0, 14);
+  const saved = r.checkpointing.filter((c) => ckpt.has(c.id)).reduce((a, c) => a + c.saved_bytes, 0);
+  const extra = r.checkpointing.filter((c) => ckpt.has(c.id)).reduce((a, c) => a + c.recompute_flops, 0);
+  const nCompute = r.blocks.filter((b) => b.bound === "compute").length;
+  return (
+    <>
+      <div className="section">
+        <h3>Target hardware</h3>
+        <select className="select" style={{ width: "100%" }} value={r.hardware.key} onChange={(e) => setHw(e.target.value)}>
+          {Object.entries(r.hardware_options).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <label className="check">batch <input className="select pin" type="number" min={1} value={batch ?? r.batch}
+          onChange={(e) => setBatch(Math.max(1, Number(e.target.value) || 1))} /></label>
+        <div className="kv">
+          <span className="k">ridge</span><span className="v">{r.ridge_flops_per_byte} FLOP/byte</span>
+          <span className="k">forward (ideal)</span><span className="v">{r.est_forward_ms.toPrecision(3)} ms</span>
+          <span className="k">activations</span><span className="v">{bytes(r.activation_bytes_total)} ({r.precision})</span>
+          <span className="k">blocks</span><span className="v">{nCompute} compute-bound · {r.blocks.length - nCompute} memory-bound</span>
+        </div>
+        <div className="hint">First-order estimate from datasheet peaks; traced at batch {r.traced_batch} and scaled.</div>
+      </div>
+      <div className="section">
+        <h3>Slowest blocks</h3>
+        <table className="t"><thead><tr><th>block</th><th>AI</th><th>bound</th><th>µs</th></tr></thead>
+          <tbody>{top.map((b) => (
+            <tr key={b.id} style={{ cursor: "pointer" }} onClick={() => select(b.id)}>
+              <td className="mono" title={b.id}>{b.label}{b.instances > 1 ? ` ×${b.instances}` : ""}</td>
+              <td>{b.intensity}</td><td><span className={`bound ${b.bound}`}>{b.bound}</span></td><td>{b.est_us.toPrecision(3)}</td>
+            </tr>
+          ))}</tbody></table>
+      </div>
+      <div className="section">
+        <h3>Activation checkpointing</h3>
+        {r.checkpointing.length === 0 && <div className="hint">No candidate blocks.</div>}
+        {r.checkpointing.map((c) => (
+          <label key={c.id} className="check" title={c.id}>
+            <input type="checkbox" checked={ckpt.has(c.id)} onChange={() => {
+              const n = new Set(ckpt); if (n.has(c.id)) n.delete(c.id); else n.add(c.id); setCkpt(n);
+            }} />
+            <span style={{ flex: 1 }}>{c.label}{c.instances > 1 ? ` ×${c.instances}` : ""}</span>
+            <span className="hint" style={{ margin: 0 }}>−{bytes(c.saved_bytes)}</span>
+          </label>
+        ))}
+        {ckpt.size > 0 && <div className="warnbox">Saves ≈ {bytes(saved)} of activation memory for ≈ {human(extra)} extra recompute FLOPs per step.</div>}
+      </div>
     </>
   );
 }
@@ -194,7 +278,9 @@ export function SidePanel({ ir }: { ir: ArchIR }) {
   const tab = useStore((s) => s.sideTab);
   const setTab = useStore((s) => s.setSideTab);
   const nd = ir.diagnostics?.length ?? 0;
-  const tabs: [SideTab, string][] = [["node", "Details"], ["recipe", "Recipe"], ["diagnostics", `Issues${nd ? ` (${nd})` : ""}`], ["git", "Git"]];
+  const t2 = ((ir.active_tiers as number[] | undefined) ?? []).includes(2);
+  const tabs: [SideTab, string][] = [["node", "Details"], ["recipe", "Recipe"], ["diagnostics", `Issues${nd ? ` (${nd})` : ""}`],
+    ...(t2 ? [["roofline", "Roofline"] as [SideTab, string]] : []), ["git", "Git"]];
   return (
     <aside className="side">
       <div className="side-tabs" role="tablist">
@@ -205,6 +291,7 @@ export function SidePanel({ ir }: { ir: ArchIR }) {
         {tab === "recipe" && <RecipeTab ir={ir} />}
         {tab === "diagnostics" && <DiagnosticsTab ir={ir} />}
         {tab === "git" && <GitTab />}
+        {tab === "roofline" && <RooflineTab ir={ir} />}
       </div>
     </aside>
   );

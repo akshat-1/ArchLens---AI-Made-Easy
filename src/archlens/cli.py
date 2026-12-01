@@ -159,7 +159,8 @@ def inspect(
 
     state = make_state([repo_path], tier, entry)
     proj = next(iter(state.projects.values()))
-    proj.ir, proj.banners = result.ir, result.banners
+    proj.settings = settings
+    proj.adopt(result)
     serve(state, host, port, open_browser=not no_browser)
 
 

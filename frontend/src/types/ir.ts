@@ -8,3 +8,7 @@ export type IREdge = GenEdge;
 export type Diagnostic = GenDiag;
 export type ParamValue = GenPV;
 export type Recipe = GenRecipe;
+export type {
+  EditPatch, UpdateParamOp, InsertBlockOnEdgeOp, DeleteBlockOp, ReorderContainerOp, VerificationReport,
+  VerificationDeltas, FileDiff, StageResult,
+} from "./generated";

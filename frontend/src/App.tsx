@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useStore, type Tab } from "./store";
 import { Inspect } from "./views/Inspect";
+import { Edit } from "./views/Edit";
 import { PaperStudio } from "./views/PaperStudio";
 
 export function App() {
@@ -11,7 +12,7 @@ export function App() {
   const reanalyze = useStore((s) => s.reanalyze);
   useEffect(() => { init(); }, [init]);
 
-  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit (v0.2)", false]];
+  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit", true]];
   const diags = ir?.diagnostics ?? [];
   const nErr = diags.filter((d) => d.severity === "error").length;
   const nWarn = diags.filter((d) => d.severity === "warning").length;
@@ -43,7 +44,7 @@ export function App() {
       <main style={{ minHeight: 0, display: "grid" }}>
         {error ? <div className="centered"><div className="err">{error}</div></div>
           : !ir ? <div className="centered">{loading ? "Analyzing…" : "Loading…"}</div>
-          : tab === "paper" ? <PaperStudio ir={ir} /> : <Inspect ir={ir} />}
+          : tab === "paper" ? <PaperStudio ir={ir} /> : tab === "edit" ? <Edit ir={ir} /> : <Inspect ir={ir} />}
       </main>
     </div>
   );

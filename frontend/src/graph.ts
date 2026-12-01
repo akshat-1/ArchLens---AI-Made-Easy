@@ -53,6 +53,8 @@ export function defaultCollapsed(ix: GraphIndex): Set<string> {
 
 export interface VisNodeData extends Record<string, unknown> {
   ir: IRNode;
+  change?: "added" | "modified";
+  bad?: boolean;
   label: string;
   repeat: number;
   collapsed: boolean;
@@ -134,8 +136,12 @@ export async function buildGraph(ir: ArchIR, ix: GraphIndex, collapsed: Set<stri
     const shape = e.tensor_shape ? (e.tensor_shape as (string | number)[]).join("×") : undefined;
     const prev = seen.get(key);
     const skip = e.kind === "skip" && t === e.target;
-    if (prev) { if (skip) prev.data = { ...prev.data, skip: true }; continue; }
-    seen.set(key, { id: key, source: s, target: t, type: "arch", data: { skip, shape } });
+    if (prev) {
+      const d = prev.data as { skip?: boolean; irEdges: string[] };
+      prev.data = { ...d, skip: d.skip || skip, irEdges: [...d.irEdges, e.id] };
+      continue;
+    }
+    seen.set(key, { id: key, source: s, target: t, type: "arch", data: { skip, shape, irEdges: [e.id] } });
   }
 
   // ELK hierarchy

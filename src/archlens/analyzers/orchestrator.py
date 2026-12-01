@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from archlens.analyzers.tier1_ast.analyze import analyze_tier1
+from archlens.analyzers.tier1_ast.analyze import Tier1Result, analyze_tier1
 from archlens.config import Settings
 from archlens.ir.schema import ArchIR, Diagnostic
 
@@ -18,40 +20,114 @@ class InspectResult:
     requested_tier: TierRequest
     effective_tier: int
     banners: list[str] = field(default_factory=list)
+    tier1: Tier1Result | None = None
+    tier2_cached: bool = False
+    worker_python: str | None = None
 
 
-def resolve_tier(requested: TierRequest, settings: Settings) -> tuple[int, list[str]]:
-    banners: list[str] = []
+def _repo_venv_python(repo: Path) -> str | None:
+    for rel in (".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"):
+        p = repo / rel
+        if p.exists():
+            return str(p)
+    return None
+
+
+_PROBED: dict[str, bool] = {}
+
+
+def _has_torch(python: str) -> bool:
+    if python not in _PROBED:
+        from archlens.env_probe import probe_interpreter
+
+        r = probe_interpreter(python, timeout=10.0)
+        _PROBED[python] = bool(r.ok and r.torch)
+    return _PROBED[python]
+
+
+def worker_python(settings: Settings, repo: Path | None = None) -> str | None:
     env = settings.environment
-    has_worker = env.mode != "static_only" and bool(env.python_path)
+    if env.mode == "static_only":
+        return None
+    if repo is not None and env.auto_detect_repo_venv:
+        cand = _repo_venv_python(repo)
+        if cand and _has_torch(cand):
+            return cand
+    if env.python_path and Path(env.python_path).exists():
+        return env.python_path
+    return None
+
+
+def resolve_tier(requested: TierRequest, settings: Settings, python: str | None = None) -> tuple[int, list[str]]:
+    banners: list[str] = []
     if requested == "auto":
-        # Tiers 2-4 workers arrive in later milestones; auto stays on Tier 1 for now.
-        return 1, banners
+        return (2 if python else 1), banners
     want = int(requested)
     if want <= 1:
         return 1, banners
-    if not has_worker:
+    if python is None:
         banners.append(
             f"Tier {want} requested but no Python environment with torch is configured "
             "(static-only mode). Showing Tier 1. Run `archlens config --venv /path/to/python`."
         )
-    else:
-        banners.append(f"Tier {want} workers are not available in this version; showing Tier 1.")
-    return 1, banners
+        return 1, banners
+    if want > 2:
+        banners.append(f"Tier {want} workers arrive in v0.3; running Tier 2 (meta-device tracing) instead.")
+    return 2, banners
+
+
+def _with_banners(ir: ArchIR, banners: list[tuple[str, str, str]]) -> ArchIR:
+    if not banners:
+        return ir
+    extra = [
+        Diagnostic(id=f"env_{i:03d}", severity=sev, category="env", code=code, message=msg)  # type: ignore[arg-type]
+        for i, (code, sev, msg) in enumerate(banners, 1)
+    ]
+    return ir.model_copy(update={"diagnostics": [*extra, *ir.diagnostics]})
 
 
 def inspect_repo(
-    repo: Path, settings: Settings, tier: TierRequest = "auto", entry: str | None = None
+    repo: Path,
+    settings: Settings,
+    tier: TierRequest = "auto",
+    entry: str | None = None,
+    cache: bool = True,
+    on_progress: Callable[[float, str], None] | None = None,
 ) -> InspectResult:
-    effective, banners = resolve_tier(tier, settings)
-    result = analyze_tier1(repo, entry or settings.model.entry)
-    ir = result.ir
-    if banners:
-        extra = [
-            Diagnostic(
-                id=f"env_{i:03d}", severity="info", category="env", code="TIER_UNAVAILABLE", message=b
-            )
-            for i, b in enumerate(banners, 1)
-        ]
-        ir = ir.model_copy(update={"diagnostics": [*extra, *ir.diagnostics]})
-    return InspectResult(ir=ir, requested_tier=tier, effective_tier=effective, banners=banners)
+    repo = Path(repo).resolve()
+    python = worker_python(settings, repo)
+    effective, notes = resolve_tier(tier, settings, python)
+    fail_sev = "error" if settings.environment.mode == "strict" else "warning"
+    banners: list[tuple[str, str, str]] = [("TIER_UNAVAILABLE", "info", n) for n in notes]
+    t1 = analyze_tier1(repo, entry or settings.model.entry)
+    ir = t1.ir
+    cached = False
+    if effective >= 2 and python:
+        from archlens.analyzers.roofline import annotate_bounds
+        from archlens.analyzers.tier2_host import run_tier2
+        from archlens.ir.merge import merge_tier2
+        from archlens.jobs.cache import ensure_state_dir, resolve_cache_dir
+
+        cache_dir = None
+        if cache:
+            cache_dir = resolve_cache_dir(repo, settings.defaults.cache_dir)
+            if not os.environ.get("ARCHLENS_CACHE_DIR") and cache_dir.is_relative_to(repo / ".archlens"):
+                try:
+                    ensure_state_dir(repo)
+                except OSError:
+                    cache_dir = None
+        out = run_tier2(t1, settings, repo, python, cache_dir, settings.model.tier2_timeout_s, on_progress)
+        cached = out.cached
+        if out.payload is not None:
+            ir = merge_tier2(ir, out.payload)
+            ir = annotate_bounds(ir, settings.defaults.hardware)
+            for w in (out.response.warnings if out.response else []):
+                if "Forward pass could not be traced" not in w:
+                    banners.append(("TIER2_NOTE", "info", f"Tier 2: {w}"))
+        else:
+            effective = 1
+            if out.banner:
+                banners.append(("TIER2_UNAVAILABLE", fail_sev, out.banner))
+    ir = _with_banners(ir, banners)
+    return InspectResult(ir=ir, requested_tier=tier, effective_tier=effective, banners=[b[2] for b in banners],
+                         tier1=t1, tier2_cached=cached, worker_python=python)

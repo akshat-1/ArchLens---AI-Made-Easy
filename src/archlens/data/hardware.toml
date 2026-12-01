@@ -1,0 +1,53 @@
+# Target hardware for the roofline / checkpointing simulator.
+# Peak numbers are vendor datasheet values (dense, no sparsity). `half_tflops` is the
+# FP16/BF16 tensor-core rate with FP32 accumulation; `bandwidth_gbs` is DRAM/HBM bandwidth.
+# They are first-order estimates: real kernels reach 50-80% of these.
+
+[rtx3060]
+name = "NVIDIA RTX 3060 (12 GB)"
+fp32_tflops = 12.7
+half_tflops = 25.6
+bandwidth_gbs = 360
+memory_gb = 12
+
+[rtx4090]
+name = "NVIDIA RTX 4090 (24 GB)"
+fp32_tflops = 82.6
+half_tflops = 165.2
+bandwidth_gbs = 1008
+memory_gb = 24
+
+[v100]
+name = "NVIDIA V100 SXM2 (32 GB)"
+fp32_tflops = 15.7
+half_tflops = 125.0
+bandwidth_gbs = 900
+memory_gb = 32
+
+[a100]
+name = "NVIDIA A100 SXM (80 GB)"
+fp32_tflops = 19.5
+half_tflops = 312.0
+bandwidth_gbs = 2039
+memory_gb = 80
+
+[h100]
+name = "NVIDIA H100 SXM (80 GB)"
+fp32_tflops = 67.0
+half_tflops = 989.0
+bandwidth_gbs = 3350
+memory_gb = 80
+
+[jetson_orin]
+name = "NVIDIA Jetson AGX Orin (64 GB)"
+fp32_tflops = 5.3
+half_tflops = 42.5
+bandwidth_gbs = 204.8
+memory_gb = 64
+
+[apple_m3_max]
+name = "Apple M3 Max (40-core GPU)"
+fp32_tflops = 14.2
+half_tflops = 14.2
+bandwidth_gbs = 400
+memory_gb = 128

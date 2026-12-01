@@ -16,6 +16,10 @@ export const category = (op: string) => CATEGORY[op] ?? "block";
 export const COLOR_MODES: { id: ColorBy; label: string; tier: number }[] = [
   { id: "type", label: "Layer type", tier: 1 },
   { id: "health", label: "Health (lints)", tier: 1 },
+  { id: "flops", label: "FLOPs", tier: 2 },
+  { id: "params", label: "Parameters", tier: 2 },
+  { id: "act_mem", label: "Activation memory", tier: 2 },
+  { id: "bound", label: "Roofline bound", tier: 2 },
   { id: "weight_norm", label: "Weight norm", tier: 3 },
   { id: "drift", label: "Checkpoint drift", tier: 3 },
   { id: "latency", label: "Measured latency", tier: 4 },
@@ -33,8 +37,12 @@ function heat(t: number): string {
 }
 
 export function metricOf(n: IRNode, mode: ColorBy): number | null {
-  const t3 = n.tier3_weights, t4 = n.tier4_profile;
+  const t2 = n.tier2_metrics, t3 = n.tier3_weights, t4 = n.tier4_profile;
+  const rep = (n.repeat_count as number | undefined) ?? 1;
   switch (mode) {
+    case "flops": return t2?.flops != null ? (t2.flops as number) * rep : null;
+    case "params": return t2?.param_count != null ? (t2.param_count as number) * rep : null;
+    case "act_mem": return t2?.activation_bytes_fp16 != null ? (t2.activation_bytes_fp16 as number) * rep : null;
     case "weight_norm": return (t3?.l2_norm as number | null | undefined) ?? null;
     case "drift": return (t3?.checkpoint_drift_rel as number | null | undefined) ?? null;
     case "latency": return t4 ? ((t4.fwd_ms as number ?? 0) + (t4.bwd_ms as number ?? 0)) : null;
@@ -51,6 +59,10 @@ export function nodeFill(n: IRNode, mode: ColorBy, range: [number, number] | nul
     if (diag?.errors) return { bg: "color-mix(in srgb, var(--error) 30%, var(--panel))" };
     if (diag?.warnings) return { bg: "color-mix(in srgb, var(--warning) 30%, var(--panel))" };
     return { bg: "color-mix(in srgb, var(--ok) 14%, var(--panel))" };
+  }
+  if (mode === "bound") {
+    const b = n.tier2_metrics?.bound as string | null | undefined;
+    return { bg: b === "compute" ? "var(--c-attention)" : b === "memory" ? "var(--c-linear)" : "var(--panel-2)" };
   }
   const v = metricOf(n, mode);
   if (v == null || !range) return { bg: "var(--panel-2)" };

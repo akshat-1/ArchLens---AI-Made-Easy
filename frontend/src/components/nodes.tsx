@@ -2,7 +2,6 @@ import { memo } from "react";
 import { BaseEdge, EdgeLabelRenderer, Handle, Position, getSmoothStepPath, type EdgeProps, type NodeProps, type Node } from "@xyflow/react";
 import type { VisNodeData } from "../graph";
 import { nodeFill } from "../colors";
-import { useStore } from "../store";
 import { useGraphCtx } from "./graphCtx";
 
 type N = Node<VisNodeData>;
@@ -44,13 +43,15 @@ function summary(d: VisNodeData): string {
 }
 
 export const LayerNode = memo(function LayerNode({ data, id }: NodeProps<N>) {
-  const colorBy = useStore((s) => s.colorBy);
-  const { range, toggle } = useGraphCtx();
+  const { range, toggle, editing, colorBy } = useGraphCtx();
   const f = nodeFill(data.ir, colorBy, range, data.diag);
   const sub = data.collapsed ? `module · ${data.childCount} inside` : summary(data);
+  const locked = editing && data.ir.editability === "params_only" && data.ir.kind === "module";
+  const cls = `n-layer${data.repeat > 1 ? " stacked" : ""}${data.change ? ` ${data.change}` : ""}${data.bad ? " bad" : ""}`;
   return (
-    <div className={`n-layer${data.repeat > 1 ? " stacked" : ""}`} style={{ background: f.bg, color: f.fg }}
-      title={`${id}\n${data.ir.class_ref ?? data.ir.op_type}`}>
+    <div className={cls} style={{ background: f.bg, color: f.fg }}
+      title={`${id}\n${data.ir.class_ref ?? data.ir.op_type}${locked ? "\nparams only: custom code ArchLens will not restructure" : ""}`}>
+      {locked && <span className="lock" aria-label="params only">🔒</span>}
       <Handles />
       {data.collapsed && (
         <button className="expand" title="Expand" onClick={(e) => { e.stopPropagation(); toggle(id); }}>+</button>
@@ -101,12 +102,14 @@ export const nodeTypes = { layer: LayerNode, merge: MergeNode, io: IoNode, group
 export function ArchEdge(props: EdgeProps) {
   const { sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data, markerEnd } = props;
   const [path, lx, ly] = getSmoothStepPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, borderRadius: 6 });
-  const skip = Boolean((data as { skip?: boolean } | undefined)?.skip);
-  const shape = (data as { shape?: string } | undefined)?.shape;
+  const d = (data ?? {}) as { skip?: boolean; shape?: string; bad?: boolean; picked?: boolean; drop?: boolean };
+  const skip = Boolean(d.skip);
+  const shape = d.shape;
+  const stroke = d.bad ? "var(--error)" : d.picked || d.drop ? "var(--accent)" : skip ? "var(--skip)" : "var(--edge)";
   return (
     <>
-      <BaseEdge path={path} markerEnd={markerEnd}
-        style={{ stroke: skip ? "var(--skip)" : "var(--edge)", strokeWidth: 1.3, strokeDasharray: skip ? "5 3" : undefined }} />
+      <BaseEdge path={path} markerEnd={markerEnd} interactionWidth={22}
+        style={{ stroke, strokeWidth: d.bad || d.picked || d.drop ? 2.6 : 1.3, strokeDasharray: skip && !d.bad ? "5 3" : undefined }} />
       {shape && (
         <EdgeLabelRenderer>
           <div className="edge-label" style={{ transform: `translate(-50%,-50%) translate(${lx}px,${ly}px)` }}>{shape}</div>
