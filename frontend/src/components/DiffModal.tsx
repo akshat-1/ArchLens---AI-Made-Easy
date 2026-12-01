@@ -28,8 +28,9 @@ function DiffText({ text }: { text: string }) {
   );
 }
 
-export function DiffModal({ res, busy, readOnly, onApply, onClose }: {
+export function DiffModal({ res, busy, readOnly, onApply, onClose, onBenchmark, benchmarked }: {
   res: VerifyResponse | null; busy: boolean; readOnly: boolean; onApply: () => void; onClose: () => void;
+  onBenchmark?: () => void; benchmarked?: boolean;
 }) {
   const r = res?.report;
   const d = r?.deltas;
@@ -42,7 +43,9 @@ export function DiffModal({ res, busy, readOnly, onApply, onClose }: {
           <span className="spacer" />
           <button className="btn" onClick={onClose}>Close</button>
         </div>
-        {!r ? <div className="centered" style={{ padding: 40 }}>{busy ? "Running the 5-stage verification on a shadow copy…" : "—"}</div> : (
+        {!r ? <div className="centered" style={{ padding: 40 }}>{busy ? (benchmarked
+          ? "Verifying, then running a real training step on the current and the edited code…"
+          : "Running the 5-stage verification on a shadow copy…") : "—"}</div> : (
           <div className="modal-body">
             <div className="stage-list">
               {(r.stages ?? []).map((s) => (
@@ -74,6 +77,11 @@ export function DiffModal({ res, busy, readOnly, onApply, onClose }: {
         <div className="modal-foot">
           <span className="hint">Writes are atomic (os.replace) with a snapshot in .archlens/history for one-click revert.</span>
           <span className="spacer" />
+          {onBenchmark && r?.ok && !benchmarked && (
+            <button className="btn" onClick={onBenchmark} disabled={busy}
+              title="Time a real forward+backward step and measure peak memory on the current vs the edited code (Tier 4)">
+              Run empirical benchmark</button>
+          )}
           <button className="btn" onClick={onClose}>Cancel</button>
           <button className="btn primary" disabled={!r?.ok || busy || readOnly} onClick={onApply}
             title={readOnly ? "read-only demo session" : undefined}>{busy && r ? "Writing…" : "Apply changes"}</button>

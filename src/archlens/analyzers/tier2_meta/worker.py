@@ -444,6 +444,10 @@ def trace(ctx: Ctx) -> dict[str, Any]:
         "cuda_memory_allocated": (torch.cuda.memory_allocated() - cuda_before) if torch.cuda.is_available() else 0,
     }
 
+    try:  # exact state_dict keys/shapes (meta tensors: free) for the Tier 3 remap workbench
+        payload_state = {k: [int(x) for x in v.shape] for k, v in list(model.state_dict().items())[:50000]}
+    except Exception:  # noqa: BLE001 - custom state_dict hooks may need real data
+        payload_state = {}
     mod_names: dict[int, str] = {}
     modules: dict[str, dict[str, Any]] = {}
     for name, mod in model.named_modules():
@@ -464,6 +468,7 @@ def trace(ctx: Ctx) -> dict[str, Any]:
         "entry": req["entry"],
         "construction": construction,
         "modules": modules,
+        "state_shapes": payload_state,
         "total_params": modules[""]["params"],
         "trainable_params": modules[""]["trainable"],
         "total_flops": None,

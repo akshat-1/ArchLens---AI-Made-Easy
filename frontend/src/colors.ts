@@ -21,10 +21,14 @@ export const COLOR_MODES: { id: ColorBy; label: string; tier: number }[] = [
   { id: "act_mem", label: "Activation memory", tier: 2 },
   { id: "bound", label: "Roofline bound", tier: 2 },
   { id: "weight_norm", label: "Weight norm", tier: 3 },
+  { id: "spectral", label: "Spectral norm", tier: 3 },
   { id: "drift", label: "Checkpoint drift", tier: 3 },
   { id: "latency", label: "Measured latency", tier: 4 },
-  { id: "vram", label: "Peak VRAM", tier: 4 },
+  { id: "vram", label: "Activation memory (measured)", tier: 4 },
   { id: "grad", label: "Gradient flow", tier: 4 },
+  { id: "dead", label: "Dead activations", tier: 4 },
+  { id: "amp", label: "Mixed-precision drift", tier: 4 },
+  { id: "quant", label: "INT8 sensitivity", tier: 4 },
 ];
 
 function heat(t: number): string {
@@ -45,8 +49,12 @@ export function metricOf(n: IRNode, mode: ColorBy): number | null {
     case "act_mem": return t2?.activation_bytes_fp16 != null ? (t2.activation_bytes_fp16 as number) * rep : null;
     case "weight_norm": return (t3?.l2_norm as number | null | undefined) ?? null;
     case "drift": return (t3?.checkpoint_drift_rel as number | null | undefined) ?? null;
-    case "latency": return t4 ? ((t4.fwd_ms as number ?? 0) + (t4.bwd_ms as number ?? 0)) : null;
-    case "vram": return (t4?.peak_vram_bytes as number | null | undefined) ?? null;
+    case "latency": return t4?.fwd_ms != null ? (t4.fwd_ms as number) * rep : null;  // time spent in all instances
+    case "vram": return t4?.peak_vram_bytes != null ? (t4.peak_vram_bytes as number) * rep : null;
+    case "spectral": return (t3?.spectral_norm as number | null | undefined) ?? null;
+    case "dead": return (t4?.dead_activation_pct as number | null | undefined) ?? null;
+    case "quant": return (t4?.quant_int8_mse as number | null | undefined) ?? null;
+    case "amp": return t4?.fp16_cosine_vs_fp32 != null ? 1 - (t4.fp16_cosine_vs_fp32 as number) : null;
     case "grad": return (t4?.grad_l2_norm as number | null | undefined) ?? null;
     default: return null;
   }
@@ -56,6 +64,8 @@ export function nodeFill(n: IRNode, mode: ColorBy, range: [number, number] | nul
   diag?: { errors: number; warnings: number }): { bg: string; fg?: string } {
   if (mode === "type") return { bg: `var(--c-${category(n.op_type)})` };
   if (mode === "health") {
+    const t3 = n.tier3_weights;
+    if ((t3?.nan_count as number) || (t3?.inf_count as number)) return { bg: "color-mix(in srgb, var(--error) 45%, var(--panel))" };
     if (diag?.errors) return { bg: "color-mix(in srgb, var(--error) 30%, var(--panel))" };
     if (diag?.warnings) return { bg: "color-mix(in srgb, var(--warning) 30%, var(--panel))" };
     return { bg: "color-mix(in srgb, var(--ok) 14%, var(--panel))" };

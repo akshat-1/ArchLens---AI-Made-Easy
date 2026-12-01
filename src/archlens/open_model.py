@@ -37,7 +37,7 @@ def guess_root(path: Path) -> Path:
     return top
 
 
-def browse(path: str | None) -> dict[str, Any]:
+def browse(path: str | None, exts: tuple[str, ...] = (".py",)) -> dict[str, Any]:
     p = Path(path).expanduser() if path else Path.home()
     try:
         p = p.resolve()
@@ -59,8 +59,8 @@ def browse(path: str | None) -> dict[str, Any]:
             if q.is_dir():
                 if not _is_skipped_dir(name):
                     dirs.append({"name": name, "kind": "dir", "package": (q / "__init__.py").is_file()})
-            elif name.endswith(".py"):
-                pys.append({"name": name, "kind": "py", "size": q.stat().st_size})
+            elif name.lower().endswith(exts):
+                pys.append({"name": name, "kind": "py" if name.endswith(".py") else "file", "size": q.stat().st_size})
         except OSError:
             continue
     entries = (dirs + pys)[:MAX_ENTRIES]

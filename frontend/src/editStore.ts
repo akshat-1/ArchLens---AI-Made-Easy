@@ -35,7 +35,8 @@ interface EditState {
   refresh: () => void;
   pick: (p: { vis: string; ir: string[] } | null) => void;
   set: (s: Partial<EditState>) => void;
-  openDiff: () => Promise<void>;
+  openDiff: (bench?: boolean) => Promise<void>;
+  bench: boolean;
   apply: () => Promise<void>;
   revertLast: () => Promise<void>;
   loadHistory: () => Promise<void>;
@@ -46,7 +47,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 export const useEdit = create<EditState>((set, get) => ({
   pid: null, base: null, ops: [], redoStack: [], draft: null, lastGood: null, verifying: false, error: null,
   seq: 0, picked: null, pendingInsert: null, pendingScope: null, modal: null, modalBusy: false, toast: null,
-  history: [], residualArmed: false,
+  history: [], residualArmed: false, bench: false,
 
   begin: (pid, ir) => {
     const s = get();
@@ -87,12 +88,12 @@ export const useEdit = create<EditState>((set, get) => ({
   },
   pick: (picked) => set({ picked }),
   set: (s) => set(s),
-  openDiff: async () => {
+  openDiff: async (bench = false) => {
     const { ops, base, pid } = get();
     if (!pid || !base || !ops.length) return;
-    set({ modalBusy: true, modal: null });
+    set({ modalBusy: true, modal: null, bench });
     try {
-      const res = await api.verify(pid, { base_repo_hash: base.repo_hash, operations: ops }, false);
+      const res = await api.verify(pid, { base_repo_hash: base.repo_hash, operations: ops, run_empirical_benchmark: bench }, false);
       set({ modal: res, modalBusy: false });
     } catch (e) {
       set({ modalBusy: false, error: String(e) });
@@ -103,7 +104,7 @@ export const useEdit = create<EditState>((set, get) => ({
     if (!pid || !base) return;
     set({ modalBusy: true });
     try {
-      const res = await api.apply(pid, { base_repo_hash: base.repo_hash, operations: ops });
+      const res = await api.apply(pid, { base_repo_hash: base.repo_hash, operations: ops, run_empirical_benchmark: get().bench });
       if (!res.applied || !res.ir) {
         set({ modalBusy: false, modal: { ...(get().modal as VerifyResponse), report: res.report } });
         return;

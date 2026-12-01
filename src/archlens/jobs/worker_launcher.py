@@ -25,14 +25,19 @@ from pathlib import Path
 from typing import Any
 
 from archlens.ir.worker_schema import WorkerError, WorkerResponse
+from archlens.jobs.cache import finite
 from archlens.version import __version__
 
 PKG = Path(str(files("archlens")))
 # Packages (relative to archlens/) that make up the worker runtime. Stdlib + torch only.
-RUNTIME_PACKAGES = ("_wire", "analyzers/tier2_meta")
+RUNTIME_PACKAGES = ("_wire", "analyzers/tier2_meta", "analyzers/tier3_weights", "analyzers/tier4_profile")
 RUNTIME_FILES = ("__init__.py", "version.py", "analyzers/__init__.py")
 OFFLINE_VARS = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE")
-WORKERS = {"tier2": "archlens.analyzers.tier2_meta.worker"}
+WORKERS = {
+    "tier2": "archlens.analyzers.tier2_meta.worker",
+    "tier3": "archlens.analyzers.tier3_weights.worker",
+    "tier4": "archlens.analyzers.tier4_profile.worker",
+}
 
 
 class WorkerLaunchError(RuntimeError):
@@ -115,7 +120,11 @@ def run_worker(
     cwd: Path,
     timeout: float = 180.0,
     on_progress: Callable[[float, str], None] | None = None,
+    cancel: threading.Event | None = None,
+    on_start: Callable[[int], None] | None = None,
 ) -> WorkerRun:
+    """Run a worker to completion. ``cancel`` (set from another thread) kills its whole process
+    group (SIGTERM, then SIGKILL after 3 s), which also releases any GPU memory it held."""
     if not python or not Path(python).exists():
         raise WorkerLaunchError(f"worker interpreter not found: {python!r}")
     module = WORKERS.get(worker, worker)
@@ -155,19 +164,34 @@ def run_worker(
 
             reader = threading.Thread(target=pump, daemon=True)
             reader.start()
-            timed_out = False
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+            if on_start:
+                on_start(proc.pid)
+            timed_out = cancelled = False
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    proc.wait(timeout=0.05)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if cancel is not None and cancel.is_set():
+                    cancelled = True
+                elif time.monotonic() > deadline:
+                    timed_out = True
+                else:
+                    continue
                 _kill_tree(proc)
                 proc.wait()
+                break
             reader.join(timeout=2)
         wall = (time.perf_counter() - t0) * 1000
         tail = err_p.read_text(encoding="utf-8", errors="replace")[-6000:]
+        if cancelled:
+            return WorkerRun(WorkerResponse(status="error", error=WorkerError(type="Cancelled", message="cancelled by user")),
+                             proc.returncode, tail, False, wall)
         if res_p.is_file():
             try:
-                resp = WorkerResponse.model_validate(json.loads(res_p.read_text(encoding="utf-8")))
+                resp = WorkerResponse.model_validate(finite(json.loads(res_p.read_text(encoding="utf-8"))))
             except ValueError as e:
                 resp = WorkerResponse(status="error", error=WorkerError(type="ProtocolError", message=str(e)))
         else:

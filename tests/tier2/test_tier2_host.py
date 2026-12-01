@@ -33,7 +33,9 @@ def test_worker_runtime_is_stdlib_plus_torch_only():
             for m in mods:
                 if m.split(".")[0] not in ALLOWED:
                     bad.append(f"{rel}: {m}")
-                if m.startswith("archlens.") and not m.startswith(("archlens._wire", "archlens.analyzers.tier2_meta", "archlens.version")):
+                staged = ("archlens._wire", "archlens.analyzers.tier2_meta", "archlens.analyzers.tier3_weights",
+                          "archlens.analyzers.tier4_profile", "archlens.version")
+                if m.startswith("archlens.") and not m.startswith(staged):
                     bad.append(f"{rel}: {m} (not staged)")
     assert not bad, bad
 

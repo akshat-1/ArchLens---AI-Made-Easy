@@ -2,7 +2,26 @@ import type { ArchIR } from "./types/generated";
 import type { VerificationReport } from "./types/ir";
 
 export interface ProjectRef { id: string; name: string; tier?: number | null; root?: string; entry?: string | null }
-export interface FsEntry { name: string; kind: "dir" | "py"; package?: boolean; size?: number }
+export interface FsEntry { name: string; kind: "dir" | "py" | "file"; package?: boolean; size?: number }
+export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
+export interface Job {
+  id: string; project: string; kind: "weights" | "profile"; title: string; params: Record<string, unknown>;
+  status: JobStatus; pct: number; msg: string; created: number; started: number | null; finished: number | null;
+  pid: number | null; cached: boolean; error: string | null; summary: Record<string, unknown>; duration_s: number | null;
+}
+export interface JobEvent { event: "progress" | "log" | "status" | "done"; seq: number; t: number; pct?: number; msg?: string; status?: JobStatus; error?: string | null }
+export interface RemapEntry { ckpt_key: string | null; model_key: string | null; status: "exact" | "prefix_drift" | "shape_mismatch" | "missing" | "orphan"; ckpt_shape: number[] | null; model_shape: number[] | null; fix: string | null }
+export interface TensorStat {
+  shape: number[]; dtype?: string; numel?: number; nan?: number; inf?: number; zero?: number; sparsity_pct?: number; l2?: number;
+  outlier_ratio?: number | null; dead_units?: number; dead_unit_pct?: number; dead_idx?: number[]; spectral_norm?: number;
+  condition_number?: number | null; effective_rank_ratio?: number; esd_alpha?: number | null; drift_rel?: number | null; cosine?: number | null; error?: string;
+}
+export interface WeightsResult {
+  summary: Record<string, unknown>; path: string; format: string; lite: boolean; device?: { label: string } | null;
+  remap: { transform: Record<string, string>; counts: Record<string, number>; code: string; source: string; entries: RemapEntry[] };
+  tensors: Record<string, TensorStat>; before?: { path: string; only_before: string[]; only_after: string[] } | null;
+}
+export interface ProfileResult { summary: Record<string, unknown>; payload: { device: { label: string; name: string; kind: string }; params: number; batch: number | null; tasks: Record<string, any> } }
 export interface FsListing { path: string; parent: string | null; home: string; entries: FsEntry[]; truncated: boolean }
 export interface ClassChoice { name: string; line: number; is_module: boolean; bases: string[]; lines: number; doc: string }
 export interface ModelFile { file: string; root: string; rel: string; classes: ClassChoice[]; suggested: string | null }
@@ -27,6 +46,7 @@ export type EditOp =
   | { op: "DELETE_BLOCK"; node_id: string; rewire_bypass?: boolean }
   | { op: "REORDER_CONTAINER"; container_node_id: string; child_order: string[] };
 export interface PatchReq { base_repo_hash: string; operations: EditOp[]; run_empirical_benchmark?: boolean }
+export const keepListUrl = (pid: string, fmt: "json" | "yaml") => `/api/projects/${encodeURIComponent(pid)}/quant-keep-list?fmt=${fmt}`;
 export interface ShapeIssue { edge_id: string | null; node_id: string; message: string; param: string | null; expected: number | null; received: number | null }
 export interface VerifyResponse {
   report: VerificationReport; ir: ArchIR | null; shape_issues: ShapeIssue[]; notes: string[];
@@ -53,7 +73,15 @@ const p = (pid: string) => `/api/projects/${encodeURIComponent(pid)}`;
 
 export const api = {
   meta: () => fetch("/api/meta").then(j<Meta>),
-  browse: (path?: string) => fetch(`/api/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ""}`).then(j<FsListing>),
+  browse: (path?: string, kind: "py" | "weights" = "py") =>
+    fetch(`/api/fs/browse?${new URLSearchParams({ ...(path ? { path } : {}), kind })}`).then(j<FsListing>),
+  submitJob: (pid: string, kind: "weights" | "profile", params: Record<string, unknown>) =>
+    fetch(`${p(pid)}/jobs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, params }) }).then(j<Job>),
+  jobs: (pid?: string) => fetch(`/api/jobs${pid ? `?project=${encodeURIComponent(pid)}` : ""}`).then(j<Job[]>),
+  job: (id: string) => fetch(`/api/jobs/${id}`).then(j<Job>),
+  cancelJob: (id: string) => fetch(`/api/jobs/${id}/cancel`, { method: "POST" }).then(j<{ cancelled: boolean; job: Job }>),
+  weightsResult: (pid: string) => fetch(`${p(pid)}/results/weights`).then(j<WeightsResult | null>),
+  profileResult: (pid: string) => fetch(`${p(pid)}/results/profile`).then(j<ProfileResult | null>),
   modelFile: (path: string, root?: string) =>
     fetch(`/api/fs/model-file?${new URLSearchParams({ path, ...(root ? { root } : {}) })}`).then(j<ModelFile>),
   openProject: (req: OpenReq) =>

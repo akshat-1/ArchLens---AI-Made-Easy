@@ -58,6 +58,18 @@ def cache_key(worker: str, runtime: str, repo_hash: str, request: dict[str, Any]
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
+def finite(o: Any) -> Any:
+    """Replace NaN/Inf (which Python's json reads back from workers) by None: they are not valid
+    JSON for the dashboard, and the workers report the *fact* of non-finite values separately."""
+    if isinstance(o, float):
+        return o if o == o and o not in (float("inf"), float("-inf")) else None
+    if isinstance(o, dict):
+        return {k: finite(v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [finite(v) for v in o]
+    return o
+
+
 class ResultCache:
     def __init__(self, root: Path | None):
         self.root = root
@@ -71,7 +83,7 @@ class ResultCache:
             return None
         p = self._path(key)
         try:
-            return json.loads(p.read_text(encoding="utf-8"))
+            return finite(json.loads(p.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             return None
 
@@ -86,3 +98,38 @@ class ResultCache:
             os.replace(tmp, p)
         except OSError:  # read-only checkout: caching is best effort
             pass
+
+
+def file_digest(path: Path, cache_root: Path | None = None) -> str:
+    """sha256 of a (possibly multi-GB) weights file, memoised by (path, size, mtime) in
+    ``<cache>/digests.json`` so repeated jobs on an unchanged checkpoint never re-hash it."""
+    import hashlib
+
+    path = Path(path).resolve()
+    st = path.stat()
+    stamp = f"{st.st_size}:{st.st_mtime_ns}"
+    memo_p = cache_root / "digests.json" if cache_root else None
+    memo: dict[str, Any] = {}
+    if memo_p is not None:
+        try:
+            memo = json.loads(memo_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            memo = {}
+        hit = memo.get(str(path))
+        if hit and hit.get("stamp") == stamp:
+            return str(hit["sha256"])
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    if memo_p is not None:
+        memo[str(path)] = {"stamp": stamp, "sha256": digest}
+        try:
+            memo_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = memo_p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(memo), encoding="utf-8")
+            os.replace(tmp, memo_p)
+        except OSError:
+            pass
+    return digest

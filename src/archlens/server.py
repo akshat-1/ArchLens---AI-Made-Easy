@@ -41,22 +41,63 @@ class Project:
     read_only: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     verified: dict[str, Any] = field(default_factory=dict)  # patch digest -> VerifyResult (full runs)
+    tier1: Any = None
+    tier2: Any = None
+    base_ir: ArchIR | None = None  # Tier 1 (+2) before job overlays
+    overlays: dict[str, Any] = field(default_factory=dict)  # "weights" / "profile" -> latest job result
 
     def cfg(self) -> Settings:
         return self.settings or load_settings(self.root)
 
     def adopt(self, res: Any) -> None:
         """Take over an analysis done elsewhere (e.g. by the CLI before serving)."""
-        self.ir, self.banners = res.ir, res.banners
+        self.base_ir, self.banners = res.ir, res.banners
         self.effective_tier, self.worker_python = res.effective_tier, res.worker_python
+        self.tier1, self.tier2 = getattr(res, "tier1", None), getattr(res, "tier2", None)
+        self._rebuild()
 
     def analyze(self, force: bool = False) -> ArchIR:
         with self.lock:
             if self.ir is None or force:
                 res = inspect_repo(self.root, self.cfg(), self.tier, self.entry, cache=not self.read_only)
-                self.ir, self.banners = res.ir, res.banners
+                old_hash = self.base_ir.repo_hash if self.base_ir is not None else None
+                self.base_ir, self.banners = res.ir, res.banners
                 self.effective_tier, self.worker_python = res.effective_tier, res.worker_python
-            return self.ir
+                self.tier1, self.tier2 = res.tier1, res.tier2
+                if old_hash is not None and old_hash != res.ir.repo_hash:
+                    self.overlays.pop("profile", None)  # measurements describe the old code
+                self._rebuild()
+            return self.ir  # type: ignore[return-value]
+
+    def job_ctx(self) -> Any:
+        from archlens.jobs.tasks import JobContext
+
+        return JobContext(self.root, self.cfg(), self.worker_python, self.tier1, self.base_ir or self.analyze(),
+                          self.tier2, cache=not self.read_only)
+
+    def _rebuild(self) -> None:
+        if self.base_ir is None:
+            return
+        if not self.overlays:
+            self.ir = self.base_ir
+            return
+        from archlens.jobs.tasks import apply_overlays
+
+        try:
+            self.ir = apply_overlays(self.base_ir, self.job_ctx(), self.overlays)
+        except Exception:  # noqa: BLE001 - a stale overlay must never break the dashboard
+            self.overlays.clear()
+            self.ir = self.base_ir
+
+    def take_result(self, result: dict[str, Any]) -> None:
+        from archlens.jobs.tasks import combine_profile
+
+        with self.lock:
+            if result["kind"] == "weights":
+                self.overlays["weights"] = result
+            elif result["kind"] == "profile":
+                self.overlays["profile"] = combine_profile(self.overlays.get("profile"), result)
+            self._rebuild()
 
 
 def _digest(patch: EditPatch) -> str:
@@ -80,12 +121,26 @@ class AppState:
     projects: dict[str, Project]
     read_only: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
+    jobs: Any = None  # JobManager (created lazily)
+
+    def job_manager(self) -> Any:
+        from archlens.jobs.runner import JobManager
+
+        with self.lock:
+            if self.jobs is None:
+                self.jobs = JobManager(concurrency=1)
+            return self.jobs
 
     def get(self, pid: str) -> Project:
         p = self.projects.get(pid)
         if p is None:
             raise HTTPException(404, f"unknown project {pid!r}")
         return p
+
+
+class JobRequest(BaseModel):
+    kind: Literal["weights", "profile"]
+    params: dict[str, Any] = Field(default_factory=dict)
 
 
 class ExportRequest(BaseModel):
@@ -173,12 +228,13 @@ def create_app(state: AppState) -> FastAPI:
             raise HTTPException(403, "read-only session: opening other folders is disabled")
 
     @app.get("/api/fs/browse")
-    def fs_browse(path: str | None = None) -> dict[str, Any]:
+    def fs_browse(path: str | None = None, kind: Literal["py", "weights"] = "py") -> dict[str, Any]:
+        from archlens.jobs.tasks import WEIGHT_EXTS
         from archlens.open_model import OpenModelError, browse
 
         _writable()
         try:
-            return browse(path or str(_default_browse_dir(state)))
+            return browse(path or str(_default_browse_dir(state)), WEIGHT_EXTS if kind == "weights" else (".py",))
         except OpenModelError as e:
             raise HTTPException(400, str(e)) from None
 
@@ -217,6 +273,120 @@ def create_app(state: AppState) -> FastAPI:
             return JSONResponse(p.analyze(force).model_dump(mode="json"))
         except EntryNotFound as e:
             raise HTTPException(400, str(e)) from None
+
+    # ------------------------------------------------------------ jobs (Tier 3 / Tier 4)
+    def _job_titles(req: JobRequest) -> str:
+        from archlens.analyzers.tier4_host import TASK_TITLES
+
+        if req.kind == "weights":
+            name = Path(str(req.params.get("weights") or "?")).name
+            return f"Weights check: {name}" + (" vs earlier checkpoint" if req.params.get("weights_before") else "")
+        tasks = req.params.get("tasks") or ["profile"]
+        if len(tasks) == 1:
+            return TASK_TITLES.get(tasks[0], tasks[0])
+        return f"Profile: {len(tasks)} tasks ({', '.join(tasks)})"
+
+    @app.post("/api/projects/{pid}/jobs")
+    def submit_job(pid: str, req: JobRequest) -> dict[str, Any]:
+        from archlens.jobs import tasks as T
+
+        p = state.get(pid)
+        if p.read_only:
+            raise HTTPException(403, "read-only session: jobs are disabled")
+        p.analyze()
+        ctx = p.job_ctx()
+        run, quick = (T.weights_run, T.weights_quick) if req.kind == "weights" else (T.profile_run, T.profile_quick)
+        try:  # validate up front (bad path, unknown inputs) so the user gets a 400, not a failed job
+            if req.kind == "weights":
+                T._weights_request(ctx, req.params)
+            else:
+                T._profile_request(ctx, req.params)
+        except T.JobError as e:
+            raise HTTPException(400, str(e)) from None
+        mgr = state.job_manager()
+        job = mgr.submit(pid, req.kind, _job_titles(req), req.params,
+                         lambda job: run(ctx, req.params, job), quick=lambda job: quick(ctx, req.params))
+        return job.public()
+
+    def _on_done(job: Any) -> None:
+        if job.status == "done" and job.result:
+            proj = state.projects.get(job.project)
+            if proj is not None:
+                proj.take_result(job.result)
+
+    _on_done.archlens_hook = True  # type: ignore[attr-defined]
+    mgr0 = state.job_manager()
+    mgr0.on_done[:] = [cb for cb in mgr0.on_done if not getattr(cb, "archlens_hook", False)] + [_on_done]
+
+    @app.get("/api/jobs")
+    def list_jobs(project: str | None = None) -> list[dict[str, Any]]:
+        return [j.public() for j in state.job_manager().list(project)]
+
+    @app.get("/api/jobs/{jid}")
+    def get_job(jid: str) -> dict[str, Any]:
+        job = state.job_manager().jobs.get(jid)
+        if job is None:
+            raise HTTPException(404, f"unknown job {jid!r}")
+        return job.public()
+
+    @app.post("/api/jobs/{jid}/cancel")
+    def cancel_job(jid: str) -> dict[str, Any]:
+        mgr = state.job_manager()
+        if jid not in mgr.jobs:
+            raise HTTPException(404, f"unknown job {jid!r}")
+        return {"cancelled": mgr.cancel(jid), "job": mgr.jobs[jid].public()}
+
+    @app.get("/api/jobs/{jid}/events")
+    def job_events(jid: str, after: int = -1):
+        from fastapi.responses import StreamingResponse
+
+        job = state.job_manager().jobs.get(jid)
+        if job is None:
+            raise HTTPException(404, f"unknown job {jid!r}")
+
+        def gen():
+            import json as _json
+
+            for ev in job.stream(after):
+                if ev is None:
+                    yield ": keep-alive\n\n"
+                else:
+                    yield f"id: {ev['seq']}\ndata: {_json.dumps(ev)}\n\n"
+
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/projects/{pid}/results/{kind}")
+    def job_result(pid: str, kind: Literal["weights", "profile"]) -> dict[str, Any] | None:
+        p = state.get(pid)
+        res = p.overlays.get(kind)
+        if res is None:
+            return None  # type: ignore[return-value]  # no results yet (not an error)
+        if kind == "weights":
+            return {"summary": res["summary"], "remap": res["remap"], "path": res["path"],
+                    "tensors": res["payload"].get("tensors", {}), "format": res["payload"].get("format"),
+                    "device": res["payload"].get("device"), "before": res["payload"].get("before"),
+                    "lite": bool(res["payload"].get("lite"))}
+        return {"summary": res["summary"], "payload": res["payload"]}
+
+    @app.get("/api/projects/{pid}/quant-keep-list")
+    def quant_keep_list(pid: str, fmt: Literal["json", "yaml"] = "json") -> Response:
+        res = state.get(pid).overlays.get("profile")
+        q = ((res or {}).get("payload", {}).get("tasks") or {}).get("quant")
+        if not q or "keep_list" not in q:
+            raise HTTPException(404, "run the quantization sensitivity job first")
+        doc = {"threshold_rel_mse": q["threshold"], **q["keep_list"]}
+        if fmt == "yaml":
+            lines = [f"threshold_rel_mse: {q['threshold']}"]
+            for k, v in q["keep_list"].items():
+                lines.append(f"{k}:" + ("" if v else " []"))
+                lines += [f"  - {x}" for x in v]
+            return Response("\n".join(lines) + "\n", media_type="application/x-yaml",
+                            headers={"Content-Disposition": "attachment; filename=quant_keep_list.yaml"})
+        import json as _json
+
+        return Response(_json.dumps(doc, indent=2), media_type="application/json",
+                        headers={"Content-Disposition": "attachment; filename=quant_keep_list.json"})
 
     @app.get("/api/projects/{pid}/ir")
     def get_ir(pid: str) -> JSONResponse:
@@ -314,8 +484,9 @@ def create_app(state: AppState) -> FastAPI:
             from archlens.jobs.cache import ensure_state_dir
 
             ensure_state_dir(p.root)
-        return verify(p.root, patch, p.cfg(), base_ir=base, python=p.worker_python,
-                      run_tier2=not quick, shadow_parent=shadow_parent, entry=p.entry)
+        return verify(p.root, patch, p.cfg(), base_ir=p.base_ir or base, python=p.worker_python,
+                      run_tier2=not quick, shadow_parent=shadow_parent, entry=p.entry,
+                      base_tier1=p.tier1, base_tier2=p.tier2)
 
     @app.post("/api/projects/{pid}/edit/verify")
     def edit_verify(pid: str, patch: EditPatch, quick: bool = False) -> dict[str, Any]:

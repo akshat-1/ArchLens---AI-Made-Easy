@@ -7,7 +7,7 @@ written by :func:`apply_patch` after all stages pass.
    proof that the requested mutation appears, and lint deltas.
 3. **shape_check:** Tier 2 meta/FakeTensor forward in the shadow. Without a torch environment
    it falls back to static width propagation, with an amber warning.
-4. **empirical_benchmark:** optional (Tier 4, v0.3), skipped otherwise.
+4. **empirical_benchmark:** optional real training step (Tier 4) on the current vs the edited code.
 5. **diff_preview:** unified diffs plus a ``git status`` dirty-file warning.
 """
 
@@ -18,6 +18,7 @@ import difflib
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from archlens.analyzers.tier1_ast.analyze import Tier1Result, analyze_tier1
 from archlens.config import Settings
@@ -120,6 +121,59 @@ def _training_vram(ir: ArchIR) -> int | None:
     return meta.total_params * BYTES_PER_PARAM_TRAIN + acts
 
 
+BENCH_PARAMS = {"iters": 3, "warmup": 1, "steps": 1, "time_budget_s": 30}
+
+
+def _benchmark(repo: Path, shadow: Path, settings: Settings, python: str | None, base_t1: Any, base_ir: ArchIR,
+               base_t2: Any, new_t1: Any, new_ir: ArchIR, new_t2: Any) -> tuple[str, list[str]]:
+    """Real training step on the current code vs the shadow copy: step time, peak memory, gradients."""
+    from archlens.analyzers.tier4_host import Tier4Unavailable, build_request
+    from archlens.jobs.worker_launcher import run_worker
+
+    if python is None:
+        return "skipped", ["needs a Python environment with torch"]
+    if base_t1 is None or base_t2 is None or new_t2 is None:
+        return "skipped", ["needs Tier 2 results (forward() inputs) for both versions"]
+    try:
+        reqs = [build_request(base_t1, base_ir, settings, repo, base_t2, ["profile", "stress"], BENCH_PARAMS),
+                build_request(new_t1, new_ir, settings, shadow, new_t2, ["profile", "stress"], BENCH_PARAMS)]
+    except Tier4Unavailable as e:
+        return "skipped", [str(e)]
+    runs = []
+    for req, cwd in zip(reqs, (repo, shadow), strict=True):
+        r = run_worker(python, "tier4", req, cwd, timeout=600).response
+        if r.status == "error" or not r.payload:
+            who = "current code" if cwd == repo else "edited code"
+            return ("failed" if cwd == shadow else "warning"), [
+                f"benchmark on the {who} failed: {r.error.type if r.error else 'error'}: "
+                f"{(r.error.message if r.error else '')[:300]}"]
+        runs.append(r.payload.get("tasks") or {})
+    (bp, bs), (np_, ns) = [(t.get("profile") or {}, t.get("stress") or {}) for t in runs]
+    if np_.get("error") or ns.get("error"):
+        e = np_.get("error") or ns.get("error")
+        return "failed", [f"the edited model fails a real training step: {e.get('type')}: {str(e.get('message'))[:300]}"]
+    msgs, status = [], "passed"
+
+    def cmp(label: str, a: float | None, b: float | None, fmt) -> None:
+        nonlocal status
+        if a is None or b is None:
+            return
+        pct = 100.0 * (b - a) / a if a else 0.0
+        msgs.append(f"{label}: {fmt(a)} -> {fmt(b)} ({pct:+.0f}%)")
+        if pct > 25:
+            status = "warning"
+
+    cmp("step time", bp.get("step_ms"), np_.get("step_ms"), lambda v: f"{v:.2f} ms")
+    cmp("peak memory", bp.get("peak_bytes"), np_.get("peak_bytes"), lambda v: f"{v / 2**20:.2f} MB")
+    bad = [g for g in ns.get("nonfinite_grads") or [] if g not in (bs.get("nonfinite_grads") or [])]
+    if bad:
+        status = "failed"
+        msgs.append(f"gradients become NaN/Inf after the edit: {', '.join(bad[:5])}")
+    else:
+        msgs.append("gradients stay finite in every layer")
+    return status, msgs
+
+
 def verify(
     repo: Path,
     patch: EditPatch,
@@ -129,6 +183,8 @@ def verify(
     run_tier2: bool = True,
     shadow_parent: Path | None = None,
     entry: str | None = None,
+    base_tier1: Any = None,
+    base_tier2: Any = None,
 ) -> VerifyResult:
     repo = Path(repo).resolve()
     t_start = time.perf_counter()
@@ -223,6 +279,7 @@ def verify(
         final_ir = new_ir
         msgs3: list[str] = []
         status3 = "passed"
+        shadow_t2 = None
         if python and run_tier2:
             from archlens.analyzers.tier2_host import run_tier2 as _run_t2
             from archlens.ir.merge import merge_tier2
@@ -230,6 +287,7 @@ def verify(
             t0 = time.perf_counter()
             out = _run_t2(t1_new, settings, shadow, python, None, settings.model.tier2_timeout_s)
             timings["tier2"] = round((time.perf_counter() - t0) * 1000, 1)
+            shadow_t2 = out.payload
             base_forward_ok = 2 in base_ir.active_tiers and not any(
                 d.code in ("TIER2_FORWARD_FAILED", "TIER2_PARTIAL_FORWARD") for d in base_ir.diagnostics)
             base_partial = any(d.code == "TIER2_PARTIAL_FORWARD" for d in base_ir.diagnostics)
@@ -277,9 +335,17 @@ def verify(
                         diffs=[_diff(r, ws.original.get(r), d) for r, d in changes.items()])
 
         # ---- stage 4: empirical benchmark (Tier 4)
-        stages.append(_stage(4, "empirical_benchmark", "skipped",
-                             ["the empirical benchmark arrives with Tier 4 jobs in v0.3"]
-                             if patch.run_empirical_benchmark else ["not requested"]))
+        if not patch.run_empirical_benchmark:
+            stages.append(_stage(4, "empirical_benchmark", "skipped", ["not requested"]))
+        else:
+            t0 = time.perf_counter()
+            status4, msgs4 = _benchmark(repo, shadow, settings, python, base_tier1, base_ir, base_tier2,
+                                        t1_new, final_ir, shadow_t2)
+            timings["benchmark"] = round((time.perf_counter() - t0) * 1000, 1)
+            stages.append(_stage(4, "empirical_benchmark", status4, msgs4))
+            if status4 == "failed":
+                return done(False, final_ir, static_new,
+                            diffs=[_diff(r, ws.original.get(r), d) for r, d in changes.items()])
 
         # ---- stage 5: diff preview
         diffs = [_diff(r, ws.original.get(r), d) for r, d in changes.items()]

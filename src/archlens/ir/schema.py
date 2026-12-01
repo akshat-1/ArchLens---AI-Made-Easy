@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-IR_VERSION = "1.0.0"
+IR_VERSION = "1.1.0"
 
 Editability = Literal["editable", "params_only", "managed"]
 NodeKind = Literal["module", "container", "op", "input", "output", "param"]
@@ -25,7 +25,7 @@ Provenance = Literal[
     "unresolved",  # not statically traceable
 ]
 Severity = Literal["error", "warning", "info"]
-DiagCategory = Literal["ml_lint", "drift", "export", "structure", "env", "config"]
+DiagCategory = Literal["ml_lint", "drift", "export", "structure", "env", "config", "weights", "profile"]
 
 
 class _Frozen(BaseModel):

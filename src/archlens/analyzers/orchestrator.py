@@ -6,6 +6,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from archlens.analyzers.tier1_ast.analyze import Tier1Result, analyze_tier1
 from archlens.config import Settings
@@ -23,6 +24,7 @@ class InspectResult:
     tier1: Tier1Result | None = None
     tier2_cached: bool = False
     worker_python: str | None = None
+    tier2: Any = None  # Tier2Payload when Tier 2 ran (inputs + exact state_dict shapes for Tiers 3/4)
 
 
 def _repo_venv_python(repo: Path) -> str | None:
@@ -71,17 +73,16 @@ def resolve_tier(requested: TierRequest, settings: Settings, python: str | None 
             "(static-only mode). Showing Tier 1. Run `archlens config --venv /path/to/python`."
         )
         return 1, banners
-    if want > 2:
-        banners.append(f"Tier {want} workers arrive in v0.3; running Tier 2 (meta-device tracing) instead.")
-    return 2, banners
+    return 2, banners  # Tiers 3/4 run as jobs on top of the Tier 2 result (see archlens.jobs.tasks)
 
 
 def _with_banners(ir: ArchIR, banners: list[tuple[str, str, str]]) -> ArchIR:
     if not banners:
         return ir
+    start = 1 + sum(1 for d in ir.diagnostics if d.id.startswith("env_"))
     extra = [
         Diagnostic(id=f"env_{i:03d}", severity=sev, category="env", code=code, message=msg)  # type: ignore[arg-type]
-        for i, (code, sev, msg) in enumerate(banners, 1)
+        for i, (code, sev, msg) in enumerate(banners, start)
     ]
     return ir.model_copy(update={"diagnostics": [*extra, *ir.diagnostics]})
 
@@ -102,6 +103,7 @@ def inspect_repo(
     t1 = analyze_tier1(repo, entry or settings.model.entry)
     ir = t1.ir
     cached = False
+    tier2_payload = None
     if effective >= 2 and python:
         from archlens.analyzers.roofline import annotate_bounds
         from archlens.analyzers.tier2_host import run_tier2
@@ -121,6 +123,7 @@ def inspect_repo(
         for n in (out.request or {}).get("host_notes", []):
             banners.append(("TIER2_NOTE", "info", f"Tier 2: {n}"))
         if out.payload is not None:
+            tier2_payload = out.payload
             ir = merge_tier2(ir, out.payload)
             ir = annotate_bounds(ir, settings.defaults.hardware)
             for w in (out.response.warnings if out.response else []):
@@ -132,4 +135,4 @@ def inspect_repo(
                 banners.append(("TIER2_UNAVAILABLE", fail_sev, out.banner))
     ir = _with_banners(ir, banners)
     return InspectResult(ir=ir, requested_tier=tier, effective_tier=effective, banners=[b[2] for b in banners],
-                         tier1=t1, tier2_cached=cached, worker_python=python)
+                         tier1=t1, tier2_cached=cached, worker_python=python, tier2=tier2_payload)

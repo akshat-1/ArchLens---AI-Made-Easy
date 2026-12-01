@@ -9,7 +9,7 @@ from archlens.ir.schema import ArchIR
 pytestmark = pytest.mark.notorch
 
 SPEC_IR = {
-    "ir_version": "1.0.0",
+    "ir_version": "1.1.0",
     "repo_hash": "sha256:abc",
     "active_tiers": [1, 2, 3, 4],
     "model_meta": {"class_name": "MiniDiT", "file_path": "model.py", "line_span": [12, 148],

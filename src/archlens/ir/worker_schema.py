@@ -84,5 +84,6 @@ class Tier2Payload(_Loose):
     outputs: list[list[int]] = Field(default_factory=list)
     sweep: list[SweepEntry] = Field(default_factory=list)
     forward_ok: bool = False
+    state_shapes: dict[str, list[int]] = Field(default_factory=dict)  # model.state_dict() key -> shape
     partial_forward: bool = False  # stopped at data-dependent routing; calls recorded up to there
     forward_error: WorkerError | None = None

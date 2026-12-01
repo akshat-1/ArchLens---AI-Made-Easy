@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type GitInfo, type Roofline } from "../api";
 import { useStore, type SideTab } from "../store";
+import { JobsPanel } from "./JobsPanel";
 import type { ArchIR, Diagnostic, IRNode, ParamValue } from "../types/ir";
 import { LrChart } from "./LrChart";
 
@@ -70,6 +71,8 @@ function NodeTab({ ir }: { ir: ArchIR }) {
       </div>
       {node.class_ref && <div className="section"><h3>Class</h3><code>{node.class_ref as string}</code></div>}
       {node.tier2_metrics && <Tier2Box m={node.tier2_metrics as Record<string, unknown>} />}
+      {node.tier3_weights && <Tier3Box m={node.tier3_weights as Record<string, unknown>} />}
+      {node.tier4_profile && <Tier4Box m={node.tier4_profile as Record<string, unknown>} rep={(node.repeat_count as number) ?? 1} />}
       <div className="section"><h3>Parameters</h3><ParamTable params={(node.params_spec ?? {}) as Record<string, ParamValue>} /></div>
       <div className="section">
         <h3>Source</h3>
@@ -100,6 +103,48 @@ function Tier2Box({ m }: { m: Record<string, unknown> }) {
         {m.receptive_field != null && <><span className="k">receptive field</span><span className="v">{m.receptive_field as number}px</span></>}
         {m.bound != null && <><span className="k">roofline</span><span className="v"><span className={`bound ${m.bound as string}`}>{m.bound as string}-bound</span></span></>}
       </div>
+    </div>
+  );
+}
+
+const sci = (v: unknown, d = 3) => typeof v !== "number" ? "—" : Math.abs(v) >= 1e-2 && Math.abs(v) < 1e4 ? v.toFixed(d) : v.toExponential(2);
+
+function Tier3Box({ m }: { m: Record<string, unknown> }) {
+  const bad = (m.nan_count as number) || (m.inf_count as number);
+  return (
+    <div className="section">
+      <h3>Tier 3 (checkpoint weights)</h3>
+      <div className="kv">
+        <span className="k">key match</span><span className="v"><span className={`chip ${m.match_status as string}`}>{String(m.match_status ?? "—").replace("_", " ")}</span></span>
+        <span className="k">NaN / Inf</span><span className={`v ${bad ? "err" : ""}`}>{String(m.nan_count ?? "—")} / {String(m.inf_count ?? "—")}</span>
+        {m.dead_unit_pct != null && <><span className="k">dead units</span><span className={`v ${(m.dead_unit_pct as number) > 0 ? "warn" : ""}`}>{String(m.dead_unit_pct)}%</span></>}
+        {m.sparsity_pct != null && <><span className="k">zeros</span><span className="v">{(m.sparsity_pct as number).toFixed(2)}%</span></>}
+        <span className="k">L2 norm</span><span className="v">{sci(m.l2_norm)}</span>
+        {m.outlier_ratio != null && <><span className="k">outlier ratio</span><span className="v">{sci(m.outlier_ratio, 1)}×</span></>}
+        {m.spectral_norm != null && <><span className="k">spectral norm</span><span className="v">{sci(m.spectral_norm)}</span></>}
+        {m.effective_rank_ratio != null && <><span className="k">effective rank</span><span className="v">{(m.effective_rank_ratio as number).toFixed(2)}</span></>}
+        {m.esd_alpha != null && <><span className="k">ESD α</span><span className="v">{(m.esd_alpha as number).toFixed(2)}</span></>}
+        {m.checkpoint_drift_rel != null && <><span className="k">drift</span><span className="v">{sci(m.checkpoint_drift_rel)} (cos {sci(m.checkpoint_cosine, 4)})</span></>}
+      </div>
+    </div>
+  );
+}
+
+function Tier4Box({ m, rep }: { m: Record<string, unknown>; rep: number }) {
+  const breaks = (m.compile_graph_breaks as string[] | undefined) ?? [];
+  return (
+    <div className="section">
+      <h3>Tier 4 (measured on {String(m.device ?? "device")})</h3>
+      <div className="kv">
+        {m.fwd_ms != null && <><span className="k">forward</span><span className="v">{sci(m.fwd_ms)} ms{rep > 1 ? ` × ${rep}` : ""}</span></>}
+        {m.peak_vram_bytes != null && <><span className="k">activations</span><span className="v">{bytes(m.peak_vram_bytes as number)}</span></>}
+        {m.grad_l2_norm != null && <><span className="k">grad norm</span><span className="v">{sci(m.grad_l2_norm)}</span></>}
+        {m.dead_activation_pct != null && <><span className="k">dead units</span><span className={`v ${(m.dead_activation_pct as number) >= 50 ? "warn" : ""}`}>{(m.dead_activation_pct as number).toFixed(1)}%</span></>}
+        {m.attention_entropy != null && <><span className="k">attn entropy</span><span className="v">{(m.attention_entropy as number).toFixed(3)}</span></>}
+        {m.fp16_cosine_vs_fp32 != null && <><span className="k">low-precision cos</span><span className={`v ${(m.fp16_cosine_vs_fp32 as number) < 0.99 ? "warn" : ""}`}>{(m.fp16_cosine_vs_fp32 as number).toFixed(5)}</span></>}
+        {m.quant_int8_mse != null && <><span className="k">INT8 rel. MSE</span><span className="v">{sci(m.quant_int8_mse)}</span></>}
+      </div>
+      {breaks.length > 0 && <div className="warnbox small">torch.compile graph break: {breaks[0]}</div>}
     </div>
   );
 }
@@ -277,10 +322,11 @@ function GitTab() {
 export function SidePanel({ ir }: { ir: ArchIR }) {
   const tab = useStore((s) => s.sideTab);
   const setTab = useStore((s) => s.setSideTab);
+  const meta = useStore((s) => s.meta);
   const nd = ir.diagnostics?.length ?? 0;
   const t2 = ((ir.active_tiers as number[] | undefined) ?? []).includes(2);
   const tabs: [SideTab, string][] = [["node", "Details"], ["recipe", "Recipe"], ["diagnostics", `Issues${nd ? ` (${nd})` : ""}`],
-    ...(t2 ? [["roofline", "Roofline"] as [SideTab, string]] : []), ["git", "Git"]];
+    ...(t2 ? [["roofline", "Roofline"] as [SideTab, string]] : []), ["jobs", "Jobs"], ["git", "Git"]];
   return (
     <aside className="side">
       <div className="side-tabs" role="tablist">
@@ -292,6 +338,7 @@ export function SidePanel({ ir }: { ir: ArchIR }) {
         {tab === "diagnostics" && <DiagnosticsTab ir={ir} />}
         {tab === "git" && <GitTab />}
         {tab === "roofline" && <RooflineTab ir={ir} />}
+        {tab === "jobs" && <JobsPanel readOnly={!!meta?.read_only} />}
       </div>
     </aside>
   );

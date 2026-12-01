@@ -214,3 +214,54 @@ def test_open_model_disabled_when_read_only(examples, tmp_path):
     c = TestClient(create_app(make_state([examples / "mini_dit"], tier="1", read_only=True)))
     assert c.get("/api/fs/browse").status_code == 403
     assert c.post("/api/projects", json={"path": str(tmp_path)}).status_code == 403
+
+
+# ----------------------------------------------------------------------------- jobs (Tier 3 / 4)
+@pytest.fixture
+def cnn_client(tmp_path, examples, monkeypatch):
+    import shutil as _sh
+
+    monkeypatch.setenv("ARCHLENS_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / "buggy_cnn"
+    _sh.copytree(examples / "buggy_cnn", repo)
+    _sh.copy(examples / "micro_weights.safetensors", repo / "ckpt.safetensors")
+    state = make_state([repo], tier="1")  # no torch env: the weights job uses the header-only path
+    return TestClient(create_app(state)), state
+
+
+def test_weights_job_lite_remap_and_sse(cnn_client):
+    import json as _json
+
+    c, state = cnn_client
+    j = c.post("/api/projects/buggy-cnn/jobs", json={"kind": "weights", "params": {"weights": "ckpt.safetensors"}})
+    assert j.status_code == 200, j.text
+    jid = j.json()["id"]
+    state.job_manager().wait(jid, 30)
+    job = c.get(f"/api/jobs/{jid}").json()
+    assert job["status"] == "done" and job["summary"]["keys_exact"] == 62 and job["summary"]["lite"]
+    with c.stream("GET", f"/api/jobs/{jid}/events") as r:
+        assert r.headers["content-type"].startswith("text/event-stream")
+        evs = [_json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
+    assert evs[-1]["event"] == "done" and evs[-1]["status"] == "done"
+    res = c.get("/api/projects/buggy-cnn/results/weights").json()
+    assert res["remap"]["counts"]["exact"] == 62 and "def remap_state_dict" in res["remap"]["code"]
+    ir = c.get("/api/projects/buggy-cnn/ir").json()
+    assert 3 in ir["active_tiers"]
+    assert next(n for n in ir["nodes"] if n["id"] == "stem.conv")["tier3_weights"]["match_status"] == "exact"
+    assert [x["id"] for x in c.get("/api/jobs", params={"project": "buggy-cnn"}).json()] == [jid]
+
+
+def test_job_validation_and_errors(cnn_client, examples):
+    c, _ = cnn_client
+    bad = c.post("/api/projects/buggy-cnn/jobs", json={"kind": "weights", "params": {"weights": "nope.pt"}})
+    assert bad.status_code == 400 and "not found" in bad.json()["detail"]
+    prof = c.post("/api/projects/buggy-cnn/jobs", json={"kind": "profile", "params": {"tasks": ["profile"]}})
+    assert prof.status_code == 400 and "input" in prof.json()["detail"]
+    r = c.get("/api/projects/buggy-cnn/results/profile")
+    assert r.status_code == 200 and r.json() is None  # "no results yet" is not an error
+    assert c.get("/api/projects/buggy-cnn/quant-keep-list").status_code == 404
+    assert c.post("/api/jobs/job-9999/cancel").status_code == 404
+    assert c.get("/api/fs/browse", params={"path": str(examples), "kind": "weights"}).json()["entries"][-1]["name"] \
+        == "micro_weights.safetensors"
+    ro = TestClient(create_app(make_state([examples / "mini_dit"], tier="1", read_only=True)))
+    assert ro.post("/api/projects/mini-dit/jobs", json={"kind": "weights", "params": {}}).status_code == 403

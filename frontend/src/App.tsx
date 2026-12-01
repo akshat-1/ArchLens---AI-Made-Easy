@@ -4,6 +4,9 @@ import { Inspect } from "./views/Inspect";
 import { Edit } from "./views/Edit";
 import { PaperStudio } from "./views/PaperStudio";
 import { OpenModelDialog } from "./components/OpenModelDialog";
+import { Lab } from "./views/Lab";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { useJobs } from "./jobsStore";
 
 export function App() {
   const { meta, ir, project, loading, error, tab } = useStore();
@@ -15,7 +18,16 @@ export function App() {
   const setOpenOpen = useStore((s) => s.setOpenOpen);
   useEffect(() => { init(); }, [init]);
 
-  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit", true]];
+  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit", true], ["lab", "Lab", true]];
+  const jobToast = useJobs((s) => s.toast);
+  const running = useJobs((s) => s.jobs.filter((j) => j.status === "running" || j.status === "queued").length);
+  const loadJobs = useJobs((s) => s.load);
+  useEffect(() => { if (project && meta && !meta.read_only) loadJobs(project); }, [project, meta, loadJobs]);
+  useEffect(() => {
+    if (!jobToast) return;
+    const t = setTimeout(() => useJobs.getState().set({ toast: null }), 6000);
+    return () => clearTimeout(t);
+  }, [jobToast]);
   const diags = ir?.diagnostics ?? [];
   const nErr = diags.filter((d) => d.severity === "error").length;
   const nWarn = diags.filter((d) => d.severity === "warning").length;
@@ -35,7 +47,7 @@ export function App() {
         <nav className="tabs">
           {tabs.map(([id, label, enabled]) => (
             <button key={id} className={tab === id ? "active" : ""} disabled={!enabled} onClick={() => setTab(id)}
-              title={enabled ? undefined : "Bidirectional Edit Mode arrives in v0.2"}>{label}</button>
+              title={enabled ? undefined : "Bidirectional Edit Mode arrives in v0.2"}>{label}{id === "lab" && running ? <span className="dot-live" aria-label={`${running} job(s) running`} /> : null}</button>
           ))}
         </nav>
         <span className="spacer" />
@@ -50,9 +62,10 @@ export function App() {
       <main style={{ minHeight: 0, display: "grid" }}>
         {error ? <div className="centered"><div className="err">{error}</div></div>
           : !ir ? <div className="centered">{loading ? "Analyzing…" : "Loading…"}</div>
-          : tab === "paper" ? <PaperStudio ir={ir} /> : tab === "edit" ? <Edit ir={ir} /> : <Inspect ir={ir} />}
+          : tab === "paper" ? <PaperStudio ir={ir} /> : tab === "edit" ? <Edit ir={ir} /> : tab === "lab" ? <ErrorBoundary label="The Lab"><Lab /></ErrorBoundary> : <Inspect ir={ir} />}
       </main>
       {openOpen && <OpenModelDialog onClose={() => setOpenOpen(false)} />}
+      {jobToast && <div className="toast job-toast" role="status" onClick={() => useJobs.getState().set({ toast: null })}>{jobToast}</div>}
     </div>
   );
 }

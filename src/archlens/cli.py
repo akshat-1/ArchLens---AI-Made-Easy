@@ -102,7 +102,8 @@ def _print_summary(result) -> None:
     if meta:
         params = f"{meta.total_params:,}" if meta.total_params is not None else "unknown"
         typer.echo(f"Model: {meta.class_name} ({meta.file_path}:{meta.line_span[0]})  params≈{params}")
-    typer.echo(f"Graph: {len(ir.nodes)} nodes, {len(ir.edges)} edges   tier {result.effective_tier}")
+    tiers = "+".join(str(t) for t in (ir.active_tiers or [result.effective_tier]))
+    typer.echo(f"Graph: {len(ir.nodes)} nodes, {len(ir.edges)} edges   tier {tiers}")
     rec = ir.training_recipe
     for o in rec.optimizers:
         lr = o.args.get("lr")
@@ -129,6 +130,12 @@ def inspect(
     no_browser: Annotated[bool, typer.Option("--no-browser", help="Do not open a browser tab.")] = False,
     no_serve: Annotated[bool, typer.Option("--no-serve", help="Print the summary only.")] = False,
     non_interactive: Annotated[bool, typer.Option("--non-interactive")] = False,
+    allow_unsafe_pickle: Annotated[bool, typer.Option(
+        "--allow-unsafe-pickle", help="Load .pt checkpoints that contain arbitrary pickled objects (runs code!)."
+    )] = False,
+    profile_tasks: Annotated[str, typer.Option(
+        "--profile", help="Tier 4 tasks: profile,batch,stress,quant,compile,erf (or 'all')."
+    )] = "profile,batch,stress",
 ) -> None:
     """Analyze a repo and open the local dashboard (use --json for headless output)."""
     from archlens.analyzers.orchestrator import inspect_repo
@@ -154,6 +161,7 @@ def inspect(
     except EntryNotFound as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2) from e
+    result = _run_jobs(result, repo_path, settings, tier, weights, weights_before, allow_unsafe_pickle, profile_tasks)
     payload = result.ir.model_dump_json(indent=2)
     if json_out == "-":
         sys.stdout.write(payload + "\n")
@@ -162,7 +170,6 @@ def inspect(
         Path(json_out).write_text(payload, encoding="utf-8")
         typer.echo(f"Wrote {json_out}")
     _print_summary(result)
-    del weights, weights_before
     if json_out or no_serve:
         return
     from archlens.server import make_state, serve
@@ -171,7 +178,53 @@ def inspect(
     proj = next(iter(state.projects.values()))
     proj.settings = settings
     proj.adopt(result)
+    for kind, res in getattr(result, "job_results", {}).items():
+        proj.overlays[kind] = res
+    proj._rebuild()
     serve(state, host, port, open_browser=not no_browser)
+
+
+def _run_jobs(result, repo_path: Path, settings, tier: str, weights: Path | None, weights_before: Path | None,
+              allow_unsafe: bool, profile_tasks: str):
+    """Tier 3 (--weights) and Tier 4 (--tier 4) run synchronously in headless mode."""
+    from archlens.analyzers.orchestrator import _with_banners
+    from archlens.jobs.tasks import JobContext, JobError, apply_overlays, profile_run, weights_run
+
+    weights = weights.expanduser().resolve() if weights else None  # CLI paths are relative to the cwd
+    weights_before = weights_before.expanduser().resolve() if weights_before else None
+    want3 = weights is not None
+    want4 = tier == "4"
+    result.job_results = {}
+    if not (want3 or want4):
+        return result
+    ctx = JobContext(repo_path.resolve(), settings, result.worker_python, result.tier1, result.ir, result.tier2)
+    banners: list[tuple[str, str, str]] = []
+    if tier == "3" and not want3:
+        banners.append(("TIER_UNAVAILABLE", "info", "Tier 3 checks weights: pass --weights path/to/checkpoint."))
+    if want3:
+        params = {"weights": str(weights), "weights_before": str(weights_before) if weights_before else None,
+                  "allow_unsafe_pickle": allow_unsafe}
+        typer.echo(f"Tier 3: checking {weights.name}…", err=True)
+        try:
+            result.job_results["weights"] = weights_run(ctx, params)
+        except JobError as e:
+            banners.append(("TIER3_UNAVAILABLE", "warning", f"Tier 3 failed: {e}"))
+    if want4:
+        tasks = list(("profile", "batch", "stress", "quant", "compile", "erf")) if profile_tasks == "all" else \
+            [t.strip() for t in profile_tasks.split(",") if t.strip()]
+        typer.echo(f"Tier 4: running {', '.join(tasks)}…", err=True)
+        p4 = {"tasks": tasks}
+        if want3 and "weights" in result.job_results:
+            p4.update(weights=str(weights), weights_transform=result.job_results["weights"]["transform"],
+                      allow_unsafe_pickle=allow_unsafe)
+        try:
+            result.job_results["profile"] = profile_run(ctx, p4)
+        except JobError as e:
+            banners.append(("TIER4_UNAVAILABLE", "warning", f"Tier 4 failed: {e}"))
+    ir = apply_overlays(result.ir, ctx, result.job_results)
+    result.ir = _with_banners(ir, banners)
+    result.banners = [*result.banners, *[b[2] for b in banners]]
+    return result
 
 
 # --------------------------------------------------------------------- schema

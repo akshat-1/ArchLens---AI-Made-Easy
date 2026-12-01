@@ -36,6 +36,8 @@ def test_wheel_installs_and_demo_serves_dashboard(tmp_path):
     assert "archlens/examples/mini_dit/model.py" in names
     assert "archlens/data/hardware.toml" in names  # roofline table
     assert "archlens/analyzers/tier2_meta/worker.py" in names and "archlens/_wire/protocol.py" in names
+    assert {"archlens/analyzers/tier3_weights/worker.py", "archlens/analyzers/tier4_profile/worker.py",
+            "archlens/_wire/device_backend.py", "archlens/jobs/runner.py", "archlens/jobs/tasks.py"} <= set(names)
 
     venv = tmp_path / "venv"
     subprocess.run(["uv", "venv", "-q", "--python", f"{sys.version_info.major}.{sys.version_info.minor}", str(venv)], check=True)

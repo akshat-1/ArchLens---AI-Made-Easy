@@ -356,7 +356,7 @@ export function Edit({ ir }: { ir: ArchIR }) {
           {fixes.length > 0 && <button className="btn" onClick={autoPropagate} title={fixes.map((f) => f.message).join("\n")}>Auto-Propagate Dimensions ({fixes.length})</button>}
           <span className="spacer" />
           <button className="btn" onClick={e.discard} disabled={!e.ops.length}>Discard</button>
-          <button className="btn primary" onClick={e.openDiff} disabled={!e.ops.length || e.verifying}>Verify &amp; Save…</button>
+          <button className="btn primary" onClick={() => e.openDiff(false)} disabled={!e.ops.length || e.verifying}>Verify &amp; Save…</button>
         </div>
         {(failed.length > 0 || e.error) && (
           <div className="errrow" role="alert">
@@ -376,7 +376,9 @@ export function Edit({ ir }: { ir: ArchIR }) {
       {e.pendingScope && <ScopeDialog />}
       {(e.modal || e.modalBusy) && (
         <DiffModal res={e.modal} busy={e.modalBusy} readOnly={readOnly} onApply={e.apply}
-          onClose={() => e.set({ modal: null, modalBusy: false })} />
+          onClose={() => e.set({ modal: null, modalBusy: false })}
+          onBenchmark={(ir.active_tiers as number[] | undefined)?.includes(2) ? () => e.openDiff(true) : undefined}
+          benchmarked={e.bench} />
       )}
     </div>
   );

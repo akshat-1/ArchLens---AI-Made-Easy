@@ -2,9 +2,9 @@ import { create } from "zustand";
 import type { ArchIR } from "./types/ir";
 import { api, type Meta, type OpenReq } from "./api";
 
-export type Tab = "inspect" | "paper" | "edit";
-export type SideTab = "node" | "recipe" | "diagnostics" | "git" | "roofline";
-export type ColorBy = "type" | "health" | "flops" | "params" | "act_mem" | "bound" | "latency" | "vram" | "weight_norm" | "grad" | "drift";
+export type Tab = "inspect" | "paper" | "edit" | "lab";
+export type SideTab = "node" | "recipe" | "diagnostics" | "git" | "roofline" | "jobs";
+export type ColorBy = "type" | "health" | "flops" | "params" | "act_mem" | "bound" | "latency" | "vram" | "weight_norm" | "grad" | "drift" | "dead" | "quant" | "amp" | "spectral";
 
 interface State {
   meta: Meta | null;
