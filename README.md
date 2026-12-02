@@ -65,6 +65,7 @@ archlens inspect path/to/repo # your own model
   - **Inspect view.** A collapsible graph with ×N blocks, color-by, click-to-source with
     `__init__` and `forward()` side by side, and parameter provenance chips.
   - **Side tabs.** Training recipe with LR curve, diagnostics, and git status/diff.
+  - **Light / dark / auto theme** (header button; auto follows your OS and the choice is remembered).
   - **Open model…** Browse to any `.py` file, pick the `nn.Module` class (the top-level model is
     suggested) and analyze it next to the current project. The repo root is guessed from the
     package layout and can be changed. `archlens inspect path/to/model.py` does the same from the CLI.
@@ -116,8 +117,24 @@ archlens inspect path/to/repo # your own model
   - Results colour the graph (latency, memory, gradient flow, dead units, drift, …) and appear in
     the **Lab** tab.
 - **Edit page** (dashboard tab):
-  - Drag a layer, template (Residual, Pre-Norm Transformer, SwiGLU, Conv-Norm-Act, SE) or one of
-    your own modules onto an edge; the upstream width is filled in for you.
+  - Drag a block onto any wire; the upstream width is filled in for you. The palette has:
+    - **Blocks:**
+      - **Attention:** single-head, multi-head, masked/causal, linear attention, attention pooling.
+      - **Transformer:** encoder and causal (GPT) blocks.
+      - **MLP:** MLP, residual MLP, SwiGLU, GEGLU, top-k Mixture-of-Experts.
+      - **CNN:** ResNet basic and bottleneck, depthwise-separable, MBConv, ConvNeXt, SE, Conv-BN-Act.
+      - **Recurrent:** LSTM, bidirectional LSTM, GRU, RNN.
+      - **Graph:** GCN, GAT, GraphSAGE, EdgeConv. These take node features `(B, N, dim)` and an
+        optional `adj`; without one they build a k-NN graph.
+      - **Other:** sinusoidal and learned positions, DropPath.
+    - **Layers:** 46 built-in `torch.nn` layers (linear, conv 1–3D and transposed, normalization,
+      15 activations, pooling and resampling, dropout, embedding, `TransformerEncoderLayer`).
+    - **Repo:** your own modules.
+  - Blocks are generated as clean classes in a managed region of your file. Each takes one tensor
+    and returns one, needs no extra imports, and traces on the meta device. Search finds a block
+    across all tabs.
+  - The insert dialog warns when a wire's shape can't feed the block, e.g. attention on a 2-D
+    vector instead of tokens.
   - Edit parameters with their provenance in view. For a value that comes from a config file,
     choose *update the config globally* or *detach and hardcode it here*.
   - Delete (with bypass) and reorder blocks, with undo/redo. Mismatched widths turn the wire red,

@@ -326,3 +326,19 @@ pre.code { background: var(--code-bg); border: 1px solid var(--border); border-r
   .charts { grid-template-columns: 1fr; }
   .bar-row { grid-template-columns: minmax(0, 1fr) 70px auto; }
 }
+
+/* ---- palette groups + theme toggle */
+.pal-group { margin-bottom: 6px; }
+.pal-group-head { display: flex; align-items: center; gap: 6px; width: 100%; background: none; border: 0; padding: 6px 2px;
+  font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); text-align: left; }
+.pal-group-head:hover { color: var(--text); }
+.pal-group-head .caret { width: 10px; }
+.pal-group-head .n { margin-left: auto; font-weight: 500; }
+.bool-field { align-items: center; }
+.theme-toggle { display: inline-flex; align-items: center; gap: 5px; }
+.theme-icon { font-size: 14px; line-height: 1; }
+.react-flow { --xy-background-color: var(--bg); --xy-controls-button-background-color: var(--panel);
+  --xy-controls-button-color: var(--text); --xy-controls-button-border-color: var(--border);
+  --xy-minimap-background-color: var(--panel); }
+@media (max-width: 720px) { .theme-label { display: none; } }
+.kv .bool-field { justify-self: start; display: inline-flex; gap: 6px; align-items: center; font-size: 12px; }

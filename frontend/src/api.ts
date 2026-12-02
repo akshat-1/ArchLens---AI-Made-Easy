@@ -58,7 +58,8 @@ export interface VerifyResponse {
 }
 export interface ApplyResponse { applied: boolean; history_id?: string; report: VerificationReport; ir: ArchIR | null }
 export interface PaletteItem {
-  type: string; label: string; params: Record<string, unknown>; dim_in?: string | null; dim_out?: string | null;
+  type: string; label: string; group?: string; params: Record<string, unknown>; dim_in?: string | null; dim_out?: string | null;
+  expects?: { rank: number; desc: string } | null;
   layout?: string; hint?: string; routing?: string; disabled?: boolean;
 }
 export interface Palette { primitives: PaletteItem[]; templates: PaletteItem[]; routing: PaletteItem[]; repo: PaletteItem[] }

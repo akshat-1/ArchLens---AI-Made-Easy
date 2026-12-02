@@ -34,32 +34,55 @@ function describe(op: EditOp, ir: ArchIR | null): string {
 
 // ----------------------------------------------------------------------------- palette
 function PaletteCol({ palette, canInsert, onPick }: { palette: Palette | null; canInsert: boolean; onPick: (it: PaletteItem) => void }) {
-  const [tab, setTab] = useState<keyof Palette>("primitives");
+  const [tab, setTab] = useState<keyof Palette>("templates");
   const [q, setQ] = useState("");
+  const [closed, setClosed] = useState<Set<string>>(new Set());
   const residualArmed = useEdit((s) => s.residualArmed);
-  const items = (palette?.[tab] ?? []).filter((it) => it.label.toLowerCase().includes(q.toLowerCase()));
-  const tabs: [keyof Palette, string][] = [["primitives", "Layers"], ["templates", "Templates"], ["routing", "Routing"], ["repo", "Repo"]];
+  const needle = q.trim().toLowerCase();
+  const match = (it: PaletteItem) => !needle || `${it.label} ${it.group ?? ""} ${it.hint ?? ""} ${it.type}`.toLowerCase().includes(needle);
+  // a search looks through every tab, so "lstm" or "attention" finds the block wherever it lives
+  const source: PaletteItem[] = needle
+    ? (["templates", "primitives", "routing", "repo"] as (keyof Palette)[]).flatMap((k) => palette?.[k] ?? [])
+    : palette?.[tab] ?? [];
+  const items = source.filter(match);
+  const groups: [string, PaletteItem[]][] = [];
+  for (const it of items) {
+    const g = it.group || "Other";
+    const hit = groups.find(([name]) => name === g);
+    if (hit) hit[1].push(it); else groups.push([g, [it]]);
+  }
+  const tabs: [keyof Palette, string][] = [["templates", "Blocks"], ["primitives", "Layers"], ["routing", "Routing"], ["repo", "Repo"]];
+  const toggle = (g: string) => { const n = new Set(closed); if (n.has(g)) n.delete(g); else n.add(g); setClosed(n); };
   return (
     <aside className="palette">
-      <div className="side-tabs">
-        {tabs.map(([k, l]) => <button key={k} className={tab === k ? "active" : ""} onClick={() => setTab(k)}>{l}</button>)}
+      <div className="side-tabs" role="tablist" aria-label="Palette">
+        {tabs.map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k && !needle} className={tab === k && !needle ? "active" : ""}
+          onClick={() => { setTab(k); setQ(""); }}>{l}</button>)}
       </div>
       <div className="pal-body">
-        <input className="select" style={{ width: "100%", marginBottom: 8 }} placeholder="Filter…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="select" style={{ width: "100%", marginBottom: 8 }} placeholder="Search all blocks… (lstm, causal, gcn)"
+          value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search the palette" />
         <div className="hint" style={{ marginTop: 0, marginBottom: 8 }}>
           {canInsert ? "Edge selected: click a block to insert it there." : "Drag a block onto an edge, or click an edge first."}
         </div>
         {residualArmed && <div className="warnbox">Residual armed: the next inserted block is wrapped as x + f(x).</div>}
-        {items.map((it) => (
-          <div key={it.type + it.label} className={`pal-item${it.disabled ? " disabled" : ""}`}
-            draggable={!it.disabled && it.routing !== "residual"}
-            onDragStart={(e) => { e.dataTransfer.setData(DRAG_MIME, JSON.stringify(it)); e.dataTransfer.effectAllowed = "copy"; }}
-            onClick={() => !it.disabled && onPick(it)} title={it.hint || it.type}>
-            <div className="pal-name">{it.label}{it.disabled && <span className="badge" style={{ marginLeft: 6 }}>planned</span>}</div>
-            <div className="pal-sub">{it.hint || it.type}</div>
-          </div>
+        {groups.map(([g, list]) => (
+          <section key={g} className="pal-group">
+            <button className="pal-group-head" onClick={() => toggle(g)} aria-expanded={!closed.has(g) || !!needle}>
+              <span className="caret">{closed.has(g) && !needle ? "▸" : "▾"}</span>{g}<span className="n">{list.length}</span>
+            </button>
+            {(!closed.has(g) || needle) && list.map((it) => (
+              <div key={it.type + it.label} className={`pal-item${it.disabled ? " disabled" : ""}`}
+                draggable={!it.disabled && it.routing !== "residual"}
+                onDragStart={(e) => { e.dataTransfer.setData(DRAG_MIME, JSON.stringify(it)); e.dataTransfer.effectAllowed = "copy"; }}
+                onClick={() => !it.disabled && onPick(it)} title={it.hint || it.type}>
+                <div className="pal-name">{it.label}{it.disabled && <span className="badge" style={{ marginLeft: 6 }}>planned</span>}</div>
+                <div className="pal-sub">{it.hint || it.type}</div>
+              </div>
+            ))}
+          </section>
         ))}
-        {!items.length && <div className="hint">Nothing here.</div>}
+        {!items.length && <div className="hint">Nothing matches “{q}”.</div>}
       </div>
     </aside>
   );
@@ -98,12 +121,22 @@ function InsertDialog({ ir }: { ir: ArchIR }) {
             ) : <code>{edge ? `${edge.source} → ${edge.target}` : edgeId}</code>}
           </label>
           <div className="hint">Upstream width: {width ?? "unknown"}{edge?.tensor_shape ? ` · tensor ${(edge.tensor_shape as unknown[]).join("×")} (Tier 2)` : ""}</div>
+          {p.item.expects && edge?.tensor_shape && (edge.tensor_shape as unknown[]).length !== p.item.expects.rank && (
+            <div className="warnbox" role="alert">This block expects {p.item.expects.desc}, but this wire carries a
+              {" "}{(edge.tensor_shape as unknown[]).length}-D tensor ({(edge.tensor_shape as unknown[]).join("×")}). Pick another
+              edge, or Verify will block the edit.</div>
+          )}
           <div className="kv" style={{ marginTop: 10 }}>
             {Object.entries(params).map(([k, v]) => (
               <div key={k} style={{ display: "contents" }}>
                 <span className="k">{k}</span>
-                <input className={`select${v === null || v === "" ? " need" : ""}`} value={fmt(v)} placeholder="required"
-                  onChange={(e) => setParams({ ...params, [k]: e.target.value === "" ? null : parseValue(e.target.value, p.item.params[k]) })} />
+                {typeof p.item.params[k] === "boolean" ? (
+                  <label className="check bool-field"><input type="checkbox" checked={!!v} aria-label={k}
+                    onChange={(e) => setParams({ ...params, [k]: e.target.checked })} /> {v ? "true" : "false"}</label>
+                ) : (
+                  <input className={`select${v === null || v === "" ? " need" : ""}`} value={fmt(v)} placeholder="required"
+                    onChange={(e) => setParams({ ...params, [k]: e.target.value === "" ? null : parseValue(e.target.value, p.item.params[k]) })} />
+                )}
               </div>
             ))}
             <span className="k">attribute</span>

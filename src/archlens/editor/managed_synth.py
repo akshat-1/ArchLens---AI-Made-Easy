@@ -27,6 +27,7 @@ class Template:
     body: str  # uses {nn} for the torch.nn alias and {cls} for the class name
     layout: str = "last"  # "last" (B, ..., C) or "channels" (B, C, H, W)
     tags: list[str] = field(default_factory=list)
+    group: str = "Other"  # palette section
 
 
 TEMPLATES: dict[str, Template] = {
@@ -125,6 +126,22 @@ TEMPLATES: dict[str, Template] = {
                 return x * self.gate(self.fc2(self.act(self.fc1(self.pool(x)))))
         ''', layout="channels"),
 }
+
+
+_GROUPS = {"ResidualBlock": "MLP", "PreNormTransformer": "Transformer", "SwiGLUMLP": "MLP",
+           "ConvNormAct": "Convolution", "SEBlock": "Convolution"}
+TEMPLATES = {k: Template(**{**t.__dict__, "group": _GROUPS.get(k, t.group)}) for k, t in TEMPLATES.items()}
+
+
+def _load_library() -> None:
+    from archlens.editor.blocks import library
+
+    for name, (title, desc, group, params, dim_in, dim_out, layout, body) in library().items():
+        TEMPLATES[name] = Template(name, title, desc, params, dim_in, dim_out, body,
+                                   "channels" if layout == "channels" else "last", group=group)
+
+
+_load_library()
 
 
 def template_for(block_type: str) -> Template | None:

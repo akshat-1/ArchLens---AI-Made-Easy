@@ -3,6 +3,7 @@ import { Background, Controls, MarkerType, MiniMap, ReactFlow, ReactFlowProvider
 import "@xyflow/react/dist/style.css";
 import { buildGraph, collapsibleIds, defaultCollapsed, indexIR, type VisNodeData } from "../graph";
 import { CATEGORIES, COLOR_MODES, metricOf } from "../colors";
+import { useTheme } from "../theme";
 import { useStore } from "../store";
 import type { ArchIR } from "../types/ir";
 import { edgeTypes, nodeTypes } from "./nodes";
@@ -57,6 +58,7 @@ function edgeUnder(x: number, y: number): string | null {
 }
 
 export function GraphCanvas({ ir, edit }: { ir: ArchIR; edit?: EditDeco }) {
+  const themeMode = useTheme((s) => s.resolved);
   const ix = useMemo(() => indexIR(ir), [ir]);
   const defaults = useMemo(() => defaultCollapsed(ix), [ix]);
   const collapsedState = useStore((s) => s.collapsed);
@@ -163,6 +165,7 @@ export function GraphCanvas({ ir, edit }: { ir: ArchIR; edit?: EditDeco }) {
         {err && <div className="banner">Layout failed: {err}</div>}
         <ReactFlowProvider>
           <ReactFlow
+            colorMode={themeMode}
             nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
             onNodeClick={(_, n) => select(n.id)}
             onNodeDoubleClick={(_, n) => { if ((n.data as VisNodeData).isGroup || (n.data as VisNodeData).collapsed) toggleCollapsed(n.id, defaults); }}

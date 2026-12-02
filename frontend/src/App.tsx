@@ -6,6 +6,7 @@ import { PaperStudio } from "./views/PaperStudio";
 import { OpenModelDialog } from "./components/OpenModelDialog";
 import { Lab } from "./views/Lab";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { ThemeToggle } from "./components/ThemeToggle";
 import { useJobs } from "./jobsStore";
 
 export function App() {
@@ -65,6 +66,7 @@ export function App() {
         ) : (
           <button className="btn" onClick={reanalyze} disabled={loading || !project}>{loading ? "Analyzing…" : "Re-analyze"}</button>
         )}
+        <ThemeToggle />
         <span className="badge">v{meta?.version}</span>
       </header>
       <main style={{ minHeight: 0, display: "grid" }}>
