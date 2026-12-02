@@ -52,6 +52,7 @@ artifacts = ["src/archlens/web_dist/**"]
 
 [tool.hatch.build.targets.sdist]
 include = ["src/archlens", "examples", "tests", "docs", "README.md"]
+exclude = ["docs/img"]  # README screenshots live in the git repo only
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

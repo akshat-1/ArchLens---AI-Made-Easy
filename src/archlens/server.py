@@ -45,6 +45,7 @@ class Project:
     tier2: Any = None
     base_ir: ArchIR | None = None  # Tier 1 (+2) before job overlays
     overlays: dict[str, Any] = field(default_factory=dict)  # "weights" / "profile" -> latest job result
+    bundle: dict[str, Any] | None = None  # manifest when the project is a frozen .archlens report
 
     def cfg(self) -> Settings:
         return self.settings or load_settings(self.root)
@@ -58,6 +59,8 @@ class Project:
 
     def analyze(self, force: bool = False) -> ArchIR:
         with self.lock:
+            if self.bundle is not None and self.ir is not None:
+                return self.ir  # a report bundle is a frozen snapshot: never re-analyzed
             if self.ir is None or force:
                 res = inspect_repo(self.root, self.cfg(), self.tier, self.entry, cache=not self.read_only)
                 old_hash = self.base_ir.repo_hash if self.base_ir is not None else None
@@ -76,7 +79,7 @@ class Project:
                           self.tier2, cache=not self.read_only)
 
     def _rebuild(self) -> None:
-        if self.base_ir is None:
+        if self.base_ir is None or self.bundle is not None:
             return
         if not self.overlays:
             self.ir = self.base_ir
@@ -218,7 +221,8 @@ def create_app(state: AppState) -> FastAPI:
             "version": __version__,
             "read_only": state.read_only,
             "projects": [{"id": p.id, "name": p.name, "tier": p.effective_tier if p.ir is not None else None,
-                          "root": str(p.root), "entry": p.entry} for p in state.projects.values()],
+                          "root": str(p.root) if p.bundle is None else None, "entry": p.entry,
+                          "bundle": p.bundle} for p in state.projects.values()],
             "frontend_built": (WEB_DIST / "index.html").is_file(),
         }
 
@@ -451,7 +455,7 @@ def create_app(state: AppState) -> FastAPI:
 
     @app.put("/api/projects/{pid}/layout-overrides")
     def put_overrides(pid: str, ov: LayoutOverrides) -> dict[str, Any]:
-        if state.read_only:
+        if state.read_only or state.get(pid).read_only:
             raise HTTPException(403, "read-only session")
         save_overrides(state.get(pid).root, ov)
         return ov.model_dump()
@@ -581,6 +585,27 @@ def make_state(roots: list[Path], tier: str = "auto", entry: str | None = None, 
         pid = project_id(r.name, set(projects))
         projects[pid] = Project(pid, r.name, r, tier, entry, read_only=read_only)
     return AppState(projects, read_only)
+
+
+def add_bundle(state: AppState, path: Path, extract_to: Path) -> Project:
+    """Add a frozen, read-only project from an ``.archlens`` bundle (no repo, no torch needed)."""
+    from archlens.bundle import extract_sources, read_bundle
+
+    b = read_bundle(path)
+    root = extract_sources(b, extract_to)
+    man = dict(b.manifest)
+    man.pop("entries", None)
+    man["file"] = Path(path).name
+    name = f"{(man.get('model') or {}).get('class') or man.get('repo') or 'report'} · {Path(path).name}"
+    with state.lock:
+        pid = project_id(name, set(state.projects))
+        p = Project(pid, name, root, read_only=True)
+        p.ir = p.base_ir = b.ir
+        p.bundle = man
+        p.effective_tier = max(b.ir.active_tiers or [1])
+        p.overlays = {k: v for k, v in b.results.items() if k in ("weights", "profile")}
+        state.projects[pid] = p
+    return p
 
 
 def serve(state: AppState, host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:

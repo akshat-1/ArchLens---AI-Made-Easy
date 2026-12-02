@@ -1,7 +1,11 @@
 import type { ArchIR } from "./types/generated";
 import type { VerificationReport } from "./types/ir";
 
-export interface ProjectRef { id: string; name: string; tier?: number | null; root?: string; entry?: string | null }
+export interface BundleInfo {
+  file: string; repo: string; archlens_version: string; tiers: number[]; torch_version?: string | null;
+  device?: { label: string; name: string } | null; weights_file?: string | null; model?: { class: string; total_params: number | null } | null;
+}
+export interface ProjectRef { id: string; name: string; tier?: number | null; root?: string | null; entry?: string | null; bundle?: BundleInfo | null }
 export interface FsEntry { name: string; kind: "dir" | "py" | "file"; package?: boolean; size?: number }
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 export interface Job {

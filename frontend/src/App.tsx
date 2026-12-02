@@ -22,13 +22,14 @@ export function App() {
   const jobToast = useJobs((s) => s.toast);
   const running = useJobs((s) => s.jobs.filter((j) => j.status === "running" || j.status === "queued").length);
   const loadJobs = useJobs((s) => s.load);
-  useEffect(() => { if (project && meta && !meta.read_only) loadJobs(project); }, [project, meta, loadJobs]);
+  useEffect(() => { if (project && meta) loadJobs(project); }, [project, meta, loadJobs]);  // also report bundles
   useEffect(() => {
     if (!jobToast) return;
     const t = setTimeout(() => useJobs.getState().set({ toast: null }), 6000);
     return () => clearTimeout(t);
   }, [jobToast]);
   const diags = ir?.diagnostics ?? [];
+  const bundle = meta?.projects.find((p) => p.id === project)?.bundle ?? null;
   const nErr = diags.filter((d) => d.severity === "error").length;
   const nWarn = diags.filter((d) => d.severity === "warning").length;
 
@@ -38,9 +39,9 @@ export function App() {
         <div className="brand"><span className="brand-mark" />ArchLens</div>
         {meta && meta.projects.length > 1 ? (
           <select className="select" value={project ?? ""} onChange={(e) => setProject(e.target.value)} aria-label="Project">
-            {meta.projects.map((p) => <option key={p.id} value={p.id} title={p.root}>{p.name}</option>)}
+            {meta.projects.map((p) => <option key={p.id} value={p.id} title={p.root ?? undefined}>{p.name}</option>)}
           </select>
-        ) : meta?.projects[0] && <span className="badge" title={meta.projects[0].root}>{meta.projects[0].name}</span>}
+        ) : meta?.projects[0] && <span className="badge" title={meta.projects[0].root ?? undefined}>{meta.projects[0].name}</span>}
         {meta && !meta.read_only && (
           <button className="btn" onClick={() => setOpenOpen(true)} title="Analyze another model file or repo">Open model…</button>
         )}
@@ -56,7 +57,14 @@ export function App() {
         {nErr > 0 && <span className="badge error">{nErr} error{nErr > 1 ? "s" : ""}</span>}
         {nWarn > 0 && <span className="badge warning">{nWarn} warning{nWarn > 1 ? "s" : ""}</span>}
         {meta?.read_only && <span className="badge" title="Demo session: files are not modified">read-only</span>}
-        <button className="btn" onClick={reanalyze} disabled={loading || !project}>{loading ? "Analyzing…" : "Re-analyze"}</button>
+        {bundle ? (
+          <span className="badge accent" title={[`Report bundle ${bundle.file}`, `ArchLens ${bundle.archlens_version}`,
+            bundle.torch_version ? `torch ${bundle.torch_version}` : "", bundle.weights_file ? `weights ${bundle.weights_file}` : ""]
+            .filter(Boolean).join("\n")}>
+            report{bundle.device ? ` · measured on ${bundle.device.label}` : ""}</span>
+        ) : (
+          <button className="btn" onClick={reanalyze} disabled={loading || !project}>{loading ? "Analyzing…" : "Re-analyze"}</button>
+        )}
         <span className="badge">v{meta?.version}</span>
       </header>
       <main style={{ minHeight: 0, display: "grid" }}>

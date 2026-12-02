@@ -35,6 +35,7 @@ def test_wheel_installs_and_demo_serves_dashboard(tmp_path):
     assert any(n.startswith("archlens/web_dist/assets/") and n.endswith(".js") for n in names)
     assert "archlens/examples/mini_dit/model.py" in names
     assert "archlens/data/hardware.toml" in names  # roofline table
+    assert "archlens/examples/mini_dit.archlens" in names  # 4-tier demo report
     assert "archlens/analyzers/tier2_meta/worker.py" in names and "archlens/_wire/protocol.py" in names
     assert {"archlens/analyzers/tier3_weights/worker.py", "archlens/analyzers/tier4_profile/worker.py",
             "archlens/_wire/device_backend.py", "archlens/jobs/runner.py", "archlens/jobs/tasks.py"} <= set(names)

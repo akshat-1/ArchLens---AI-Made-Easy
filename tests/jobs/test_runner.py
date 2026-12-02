@@ -65,8 +65,11 @@ def _alive(pid: int) -> bool:
     try:  # a zombie still answers kill(0): treat it as gone
         with open(f"/proc/{pid}/stat", encoding="ascii") as f:
             return f.read().split()[2] != "Z"
-    except OSError:
-        return True
+    except OSError:  # no /proc (macOS): ask ps
+        import subprocess
+
+        st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return bool(st) and not st.startswith("Z")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process-group semantics")

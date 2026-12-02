@@ -188,7 +188,15 @@ def _run_jobs(result, repo_path: Path, settings, tier: str, weights: Path | None
               allow_unsafe: bool, profile_tasks: str):
     """Tier 3 (--weights) and Tier 4 (--tier 4) run synchronously in headless mode."""
     from archlens.analyzers.orchestrator import _with_banners
-    from archlens.jobs.tasks import JobContext, JobError, apply_overlays, profile_run, weights_run
+    from archlens.jobs.tasks import (
+        JobContext,
+        JobError,
+        apply_overlays,
+        profile_quick,
+        profile_run,
+        weights_quick,
+        weights_run,
+    )
 
     weights = weights.expanduser().resolve() if weights else None  # CLI paths are relative to the cwd
     weights_before = weights_before.expanduser().resolve() if weights_before else None
@@ -206,7 +214,7 @@ def _run_jobs(result, repo_path: Path, settings, tier: str, weights: Path | None
                   "allow_unsafe_pickle": allow_unsafe}
         typer.echo(f"Tier 3: checking {weights.name}…", err=True)
         try:
-            result.job_results["weights"] = weights_run(ctx, params)
+            result.job_results["weights"] = weights_quick(ctx, params) or weights_run(ctx, params)
         except JobError as e:
             banners.append(("TIER3_UNAVAILABLE", "warning", f"Tier 3 failed: {e}"))
     if want4:
@@ -218,7 +226,7 @@ def _run_jobs(result, repo_path: Path, settings, tier: str, weights: Path | None
             p4.update(weights=str(weights), weights_transform=result.job_results["weights"]["transform"],
                       allow_unsafe_pickle=allow_unsafe)
         try:
-            result.job_results["profile"] = profile_run(ctx, p4)
+            result.job_results["profile"] = profile_quick(ctx, p4) or profile_run(ctx, p4)
         except JobError as e:
             banners.append(("TIER4_UNAVAILABLE", "warning", f"Tier 4 failed: {e}"))
     ir = apply_overlays(result.ir, ctx, result.job_results)
@@ -251,21 +259,76 @@ def schema_dump(
 
 
 # ------------------------------------------------------- later milestones
-def _later(name: str, milestone: str) -> None:
-    typer.echo(f"`archlens {name}` is not implemented yet (planned for {milestone}).", err=True)
-    raise typer.Exit(2)
+@app.command()
+def analyze(
+    repo_path: Annotated[Path, typer.Argument(exists=True, help="Repo folder, or a model .py file.")],
+    out: Annotated[Path, typer.Option("--out", "-o", help="Bundle to write (.archlens).")] = Path("report.archlens"),
+    entry: Annotated[str | None, typer.Option("--entry", help="model.py:ClassName")] = None,
+    tier: Annotated[str, typer.Option("--tier", help="auto|1|2|3|4")] = "auto",
+    weights: Annotated[Path | None, typer.Option("--weights")] = None,
+    weights_before: Annotated[Path | None, typer.Option("--weights-before")] = None,
+    allow_unsafe_pickle: Annotated[bool, typer.Option("--allow-unsafe-pickle")] = False,
+    profile_tasks: Annotated[str, typer.Option("--profile", help="Tier 4 tasks, or 'all'.")] = "all",
+    no_source: Annotated[bool, typer.Option("--no-source", help="Do not embed source snippets.")] = False,
+) -> None:
+    """Headless analysis (e.g. on a GPU server) into a portable .archlens report bundle."""
+    from archlens.analyzers.orchestrator import inspect_repo
+    from archlens.analyzers.tier1_ast.analyze import EntryNotFound
+    from archlens.bundle import snapshot_sources, write_bundle
+    from archlens.config import load_settings
+
+    if tier not in TIER_CHOICES:
+        raise typer.BadParameter(f"--tier must be one of {', '.join(TIER_CHOICES)}")
+    if repo_path.is_file():
+        from archlens.open_model import OpenModelError, resolve_open
+
+        try:
+            repo_path, entry = resolve_open(str(repo_path), None, entry.rpartition(":")[2] if entry else None)
+        except OpenModelError as e:
+            typer.echo(f"error: {e}", err=True)
+            raise typer.Exit(2) from e
+    settings = load_settings(repo_path)
+    try:
+        result = inspect_repo(repo_path, settings, tier, entry)
+    except EntryNotFound as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(2) from e
+    result = _run_jobs(result, repo_path, settings, tier, weights, weights_before, allow_unsafe_pickle, profile_tasks)
+    results = dict(result.job_results)
+    if result.tier2 is not None:
+        results["tier2"] = result.tier2.model_dump(mode="json", by_alias=True)
+    sources = {} if no_source else snapshot_sources(repo_path, result.ir)
+    write_bundle(out, result.ir, results, sources, repo_path.resolve().name, repo=repo_path)
+    _print_summary(result)
+    typer.echo(f"Wrote {out} ({out.stat().st_size / 1024:.0f} KB, tiers "
+               f"{'+'.join(map(str, result.ir.active_tiers))}). Open it anywhere with `archlens view {out.name}`.")
 
 
-@app.command(hidden=True)
-def analyze() -> None:
-    """Headless analysis to a portable bundle (v1.0)."""
-    _later("analyze", "v1.0")
+@app.command()
+def view(
+    bundle: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="An .archlens report bundle.")],
+    port: Annotated[int, typer.Option("--port")] = 8765,
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
+) -> None:
+    """Open a report bundle in the dashboard (read-only; needs neither the repo nor torch)."""
+    import tempfile
 
+    from archlens.bundle import BundleError
+    from archlens.server import AppState, add_bundle, serve
 
-@app.command(hidden=True)
-def view() -> None:
-    """Open a portable .archlens bundle (v1.0)."""
-    _later("view", "v1.0")
+    state = AppState({}, read_only=True)
+    with tempfile.TemporaryDirectory(prefix="archlens-view-") as td:
+        try:
+            p = add_bundle(state, bundle, Path(td) / "src")
+        except BundleError as e:
+            typer.echo(f"error: {e}", err=True)
+            raise typer.Exit(2) from e
+        m = p.bundle or {}
+        dev = (m.get("device") or {}).get("label")
+        typer.echo(f"Report: {p.name}  tiers {'+'.join(map(str, m.get('tiers') or []))}"
+                   + (f"  measured on {dev}" if dev else ""))
+        serve(state, host, port, open_browser=not no_browser)
 
 
 @app.command()
@@ -338,16 +401,59 @@ def demo(
     if not roots:
         typer.echo(f"error: bundled examples not found at {ex}", err=True)
         raise typer.Exit(2)
+    import tempfile
+
+    from archlens.server import add_bundle
+
     state = make_state(roots, "1", read_only=True)
     for p in state.projects.values():
         p.analyze()
-    serve(state, host, port, open_browser=not no_browser)
+    report = ex / "mini_dit.archlens"  # all 4 tiers, measured once on a GPU: heatmaps without torch
+    with tempfile.TemporaryDirectory(prefix="archlens-demo-") as td:
+        if report.is_file():
+            add_bundle(state, report, Path(td) / "report")
+        serve(state, host, port, open_browser=not no_browser)
 
 
-@app.command("ci-diff", hidden=True)
-def ci_diff() -> None:
-    """Architecture diff for PR comments (v1.0)."""
-    _later("ci-diff", "v1.0")
+@app.command("ci-diff")
+def ci_diff(
+    revs: Annotated[str, typer.Argument(help="base..head (or base...head for the merge base; "
+                                              "a single ref compares it with the working tree)")] = "HEAD~1..HEAD",
+    repo: Annotated[Path, typer.Option("--repo", help="Repo (or a sub-folder holding the model).")] = Path("."),
+    fmt: Annotated[str, typer.Option("--format", help="github-md | json")] = "github-md",
+    out: Annotated[Path | None, typer.Option("--out", "-o", help="Write here instead of stdout.")] = None,
+    svg: Annotated[Path | None, typer.Option("--svg", help="Also write an SVG thumbnail (changes highlighted).")] = None,
+    svg_url: Annotated[str | None, typer.Option("--svg-url", help="URL of the uploaded thumbnail, embedded in the Markdown.")] = None,
+    tier: Annotated[str, typer.Option("--tier", help="1 (default: no code runs) or 2 (meta-device trace)")] = "1",
+    entry: Annotated[str | None, typer.Option("--entry", help="model.py:ClassName")] = None,
+    fail_on: Annotated[str | None, typer.Option("--fail-on", help="Exit 1 on: new-errors | new-lints | any-change")] = None,
+) -> None:
+    """Architecture / hyperparameter / lint / memory diff between two git refs (for PR comments)."""
+    import json as _json
+
+    from archlens.ci_diff import CiDiffError, run_ci_diff, thumbnail_svg, to_json, to_markdown
+
+    if fmt not in ("github-md", "json"):
+        raise typer.BadParameter("--format must be github-md or json")
+    if tier not in ("1", "2", "auto"):
+        raise typer.BadParameter("--tier must be 1, 2 or auto")
+    try:
+        r = run_ci_diff(repo, revs, tier, entry)
+    except CiDiffError as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(2) from e
+    if svg:
+        svg.write_text(thumbnail_svg(r), encoding="utf-8")
+    text = to_markdown(r, svg_url) if fmt == "github-md" else _json.dumps(to_json(r), indent=2, default=str) + "\n"
+    if out:
+        out.write_text(text, encoding="utf-8")
+        typer.echo(f"Wrote {out}", err=True)
+    else:
+        sys.stdout.write(text)
+    d = r.diff
+    if (fail_on == "new-errors" and any(x.severity == "error" for x in d.lints_new)) or \
+            (fail_on == "new-lints" and d.lints_new) or (fail_on == "any-change" and not d.empty):
+        raise typer.Exit(1)
 
 
 def main() -> None:

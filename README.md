@@ -3,10 +3,37 @@
 Local-first visual analyzer, profiler, paper-figure generator and bidirectional editor for
 PyTorch architectures.
 
-> **Status: `v0.3` (Milestone 4).** All four tiers work: static analysis, zero-compute tracing,
-> checkpoint weights and real-hardware profiling, plus the dashboard, Paper Export Studio and the
-> bidirectional Edit page. Portable report bundles and the PR bot come in v1.0. See
-> `archlens_ai_agent_specification.md` and `docs/ADR-001.md`.
+![A 4-tier report: measured latency heatmap with static, traced, weight and profiling data for the selected block](docs/img/latency-heatmap.png)
+
+ArchLens reads your PyTorch repo and shows the model as an interactive graph. It works in four
+tiers, each optional and each adding detail:
+
+| Tier | Needs | Gives you |
+|---|---|---|
+| 1 · static | nothing (no torch, no code is run) | graph, hyperparameter provenance, training recipe, ML lints |
+| 2 · meta trace | a Python with torch, **zero memory** | exact shapes, params, FLOPs, roofline |
+| 3 · weights | a checkpoint | NaN/dead units, spectral health, drift, key remap |
+| 4 · hardware | a CPU or GPU | latency, memory, max batch, gradients, quantization, compile/ONNX |
+
+It also exports paper-ready figures, edits the architecture back into your code
+(comment-preserving), writes portable report bundles, and comments architecture diffs on PRs.
+
+## 60-second tour
+
+```bash
+pip install archlens          # or: uvx archlens demo
+archlens demo                 # example repos + a 4-tier report, no torch or GPU needed
+archlens inspect path/to/repo # your own model
+```
+
+| | |
+|---|---|
+| ![Static analysis and ML lints](docs/img/inspect.png) | ![Remap Workbench and weight health](docs/img/lab-weights.png) |
+| ![Profiling results](docs/img/lab-profile.png) | ![Edit page](docs/img/edit.png) |
+
+> **Status: `v1.0`.** All four tiers, the dashboard, Paper Export Studio, the Edit page, report
+> bundles and `ci-diff` work. Design notes: `docs/ADR-001.md`; the original brief:
+> `archlens_ai_agent_specification.md`.
 
 ## What works today
 
@@ -107,7 +134,7 @@ PyTorch architectures.
 ```bash
 uv sync                                   # dev env (no torch needed)
 uv run archlens init --non-interactive --tier 1
-uv run archlens demo                                 # dashboard with both examples
+uv run archlens demo                                 # dashboard: both examples + a 4-tier report
 uv run archlens inspect examples/buggy_cnn          # analyze + open dashboard
 uv run archlens inspect examples/mini_dit --json ir.json   # headless IR
 uv run archlens inspect path/to/repo/model.py       # a single model file (root + class are guessed)
@@ -118,7 +145,7 @@ uv run archlens export examples/mini_dit -o table.tex
 PNG export from the CLI needs the optional renderer, installed with `pip install 'archlens[png]'`.
 The dashboard can also rasterize PNGs in the browser.
 
-To use Tier 2 (and Tiers 3–4 later), point ArchLens at any interpreter that has torch installed.
+To use Tiers 2–4, point ArchLens at any interpreter that has torch installed.
 ArchLens never installs anything into it: it runs a small stdlib-only worker there.
 
 ```bash
@@ -163,6 +190,36 @@ uv run archlens inspect path/to/repo --weights runs/ckpt.pt --weights-before run
 uv run archlens inspect path/to/repo --tier 4 --profile all --json report.json   # headless
 ```
 
+## Report bundles: analyze on a GPU box, look anywhere
+
+```bash
+# on the machine with the GPU and the repo
+archlens analyze path/to/repo --tier 4 --weights runs/ckpt.pt -o report.archlens
+# on your laptop (no repo, no torch)
+archlens view report.archlens
+```
+
+A bundle is one small zip file (the example report is 29 KB). It holds:
+
+- the full graph with all tiers;
+- the weights and profiling results, so the Lab tab, Remap Workbench and heatmaps work;
+- the source files the graph points at, so click-to-source works;
+- the device and torch version it was measured with.
+
+Bundles are deterministic: the same analysis gives byte-identical files. Absolute paths from the
+machine that made the bundle are removed. `archlens view` is read-only.
+
+## Architecture diffs on pull requests
+
+```bash
+archlens ci-diff main..HEAD --out comment.md --svg diff.svg
+```
+
+It reports added, removed and replaced modules, changed repeat counts, changed hyperparameters
+(with the file:line each new value comes from), new and resolved lint findings, and the change in
+parameters, training memory and FLOPs. By default it runs static analysis only, so no PR code
+executes. See `docs/ci-diff.md` for a ready-to-use GitHub Actions workflow.
+
 ## Development
 
 ```bash
@@ -179,3 +236,13 @@ when it isn't set:
 ```bash
 ARCHLENS_TEST_WORKER_PYTHON=/path/to/torch/python uv run pytest tests/tier2 tests/tier3 tests/tier4
 ```
+
+Maintenance scripts:
+
+```bash
+WORKER=/path/to/torch/python scripts/make_demo_report.sh            # rebuild examples/mini_dit.archlens
+uv run --with playwright python scripts/screenshots.py --chrome /usr/bin/google-chrome   # README images
+```
+
+Releases: bump `src/archlens/version.py`, tag `vX.Y.Z`, push the tag. `.github/workflows/release.yml`
+builds the dashboard and wheel, smoke-tests it, and publishes to PyPI via trusted publishing.
