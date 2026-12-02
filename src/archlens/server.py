@@ -141,6 +141,23 @@ class AppState:
         return p
 
 
+class StarterRequest(BaseModel):
+    starter: str = "blank"
+    name: str = "MyModel"
+    framework: Literal["pytorch", "tensorflow", "jax"] = "pytorch"
+
+
+class SaveRequest(BaseModel):
+    spec: dict[str, Any]
+    folder: str = Field(..., min_length=1)
+    overwrite: bool = False
+    open: bool = True
+
+
+class LoadRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+
+
 class JobRequest(BaseModel):
     kind: Literal["weights", "profile"]
     params: dict[str, Any] = Field(default_factory=dict)
@@ -250,6 +267,76 @@ def create_app(state: AppState) -> FastAPI:
         try:
             return inspect_file(path, root or None)
         except OpenModelError as e:
+            raise HTTPException(400, str(e)) from None
+
+    # ------------------------------------------------------------ start from scratch (builder)
+    @app.get("/api/scratch/catalog")
+    def scratch_catalog(framework: Literal["pytorch", "tensorflow", "jax"] = "pytorch") -> dict[str, Any]:
+        from archlens.scratch.model import catalog
+
+        return catalog(framework)
+
+    @app.post("/api/scratch/starter")
+    def scratch_starter(req: StarterRequest) -> dict[str, Any]:
+        from archlens.scratch.model import starter
+
+        return starter(req.starter, req.name, req.framework).model_dump(mode="json")
+
+    @app.post("/api/scratch/check")
+    def scratch_check(spec: dict[str, Any]) -> dict[str, Any]:
+        from pydantic import ValidationError
+
+        from archlens.scratch.model import ModelSpec
+        from archlens.scratch.service import report
+
+        try:
+            return report(ModelSpec.model_validate(spec))
+        except ValidationError as e:
+            raise HTTPException(422, "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()[:5])) from None
+
+    @app.get("/api/scratch/default-folder")
+    def scratch_default_folder(name: str = "MyModel") -> dict[str, str]:
+        import re as _re
+
+        slug = _re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "model"
+        return {"folder": str(Path.home() / "archlens-models" / slug)}
+
+    @app.post("/api/scratch/save")
+    def scratch_save(req: SaveRequest) -> dict[str, Any]:
+        from pydantic import ValidationError
+
+        from archlens.scratch.model import ModelSpec
+        from archlens.scratch.service import SaveError, save
+
+        _writable()
+        try:
+            spec = ModelSpec.model_validate(req.spec)
+            out = save(spec, req.folder, req.overwrite)
+        except (SaveError, ValidationError) as e:
+            raise HTTPException(400, str(e)) from None
+        except OSError as e:
+            raise HTTPException(400, f"could not write to {req.folder}: {e.strerror or e}") from None
+        if req.open and out["analyzable"]:
+            root = Path(out["folder"])
+            with state.lock:
+                existing = next((p for p in state.projects.values() if p.root == root), None)
+                if existing is not None:
+                    existing.entry, existing.ir = out["entry"], None  # re-analyze the new code
+                    out["project"] = existing.id
+                else:
+                    pid = project_id(f"{spec.name} · {root.name}", set(state.projects))
+                    state.projects[pid] = Project(pid, f"{spec.name} · {root.name}", root, "auto", out["entry"])
+                    out["project"] = pid
+        return out
+
+    @app.post("/api/scratch/load")
+    def scratch_load(req: LoadRequest) -> dict[str, Any]:
+        from archlens.scratch.service import SaveError, load
+
+        _writable()
+        try:
+            return load(req.path).model_dump(mode="json")
+        except SaveError as e:
             raise HTTPException(400, str(e)) from None
 
     @app.post("/api/projects")

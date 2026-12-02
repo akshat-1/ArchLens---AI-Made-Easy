@@ -2,7 +2,7 @@ import { create } from "zustand";
 import type { ArchIR } from "./types/ir";
 import { api, type Meta, type OpenReq } from "./api";
 
-export type Tab = "inspect" | "paper" | "edit" | "lab";
+export type Tab = "inspect" | "paper" | "edit" | "lab" | "build";
 export type SideTab = "node" | "recipe" | "diagnostics" | "git" | "roofline" | "jobs";
 export type ColorBy = "type" | "health" | "flops" | "params" | "act_mem" | "bound" | "latency" | "vram" | "weight_norm" | "grad" | "drift" | "dead" | "quant" | "amp" | "spectral";
 
@@ -22,6 +22,9 @@ interface State {
   setProject: (pid: string) => Promise<void>;
   openOpen: boolean;
   setOpenOpen: (v: boolean) => void;
+  newOpen: boolean;
+  setNewOpen: (v: boolean) => void;
+  openSaved: (pid: string) => Promise<void>;
   openModel: (req: OpenReq) => Promise<void>;
   reanalyze: () => Promise<void>;
   setTab: (t: Tab) => void;
@@ -48,7 +51,7 @@ function writeHash(tab: Tab, project: string | null, sel: string | null = null) 
 export const useStore = create<State>((set, get) => ({
   meta: null, project: null, ir: null, loading: false, error: null,
   tab: readHash().tab ?? "inspect", sideTab: "node", selected: null, collapsed: null,
-  colorBy: "type", sourceRequest: null, openOpen: false,
+  colorBy: "type", sourceRequest: null, openOpen: false, newOpen: false,
   init: async () => {
     try {
       const meta = await api.meta();
@@ -76,6 +79,12 @@ export const useStore = create<State>((set, get) => ({
     }
   },
   setOpenOpen: (openOpen) => set({ openOpen }),
+  setNewOpen: (newOpen) => set({ newOpen }),
+  openSaved: async (pid) => {
+    set({ meta: await api.meta(), tab: "inspect" });
+    if (pid === get().project) await get().reanalyze();
+    else await get().setProject(pid);
+  },
   openModel: async (req) => {
     const res = await api.openProject(req); // errors propagate to the dialog
     set({ meta: await api.meta(), openOpen: false });

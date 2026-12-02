@@ -4,6 +4,8 @@ import { Inspect } from "./views/Inspect";
 import { Edit } from "./views/Edit";
 import { PaperStudio } from "./views/PaperStudio";
 import { OpenModelDialog } from "./components/OpenModelDialog";
+import { NewModelDialog } from "./components/NewModelDialog";
+import { Builder } from "./views/Builder";
 import { Lab } from "./views/Lab";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ThemeToggle } from "./components/ThemeToggle";
@@ -17,9 +19,11 @@ export function App() {
   const reanalyze = useStore((s) => s.reanalyze);
   const openOpen = useStore((s) => s.openOpen);
   const setOpenOpen = useStore((s) => s.setOpenOpen);
+  const newOpen = useStore((s) => s.newOpen);
+  const setNewOpen = useStore((s) => s.setNewOpen);
   useEffect(() => { init(); }, [init]);
 
-  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit", true], ["lab", "Lab", true]];
+  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit", true], ["lab", "Lab", true], ["build", "Build", true]];
   const jobToast = useJobs((s) => s.toast);
   const running = useJobs((s) => s.jobs.filter((j) => j.status === "running" || j.status === "queued").length);
   const loadJobs = useJobs((s) => s.load);
@@ -44,7 +48,10 @@ export function App() {
           </select>
         ) : meta?.projects[0] && <span className="badge" title={meta.projects[0].root ?? undefined}>{meta.projects[0].name}</span>}
         {meta && !meta.read_only && (
-          <button className="btn" onClick={() => setOpenOpen(true)} title="Analyze another model file or repo">Open model…</button>
+          <>
+            <button className="btn" onClick={() => setOpenOpen(true)} title="Analyze another model file or repo">Open model…</button>
+            <button className="btn" onClick={() => setNewOpen(true)} title="Build a new architecture block by block (PyTorch, TensorFlow or JAX)">New model…</button>
+          </>
         )}
         <nav className="tabs">
           {tabs.map(([id, label, enabled]) => (
@@ -70,11 +77,13 @@ export function App() {
         <span className="badge">v{meta?.version}</span>
       </header>
       <main style={{ minHeight: 0, display: "grid" }}>
-        {error ? <div className="centered"><div className="err">{error}</div></div>
+        {tab === "build" ? <ErrorBoundary label="The builder"><Builder /></ErrorBoundary>
+          : error ? <div className="centered"><div className="err">{error}</div></div>
           : !ir ? <div className="centered">{loading ? "Analyzing…" : "Loading…"}</div>
           : tab === "paper" ? <PaperStudio ir={ir} /> : tab === "edit" ? <Edit ir={ir} /> : tab === "lab" ? <ErrorBoundary label="The Lab"><Lab /></ErrorBoundary> : <Inspect ir={ir} />}
       </main>
       {openOpen && <OpenModelDialog onClose={() => setOpenOpen(false)} />}
+      {newOpen && <NewModelDialog onClose={() => setNewOpen(false)} />}
       {jobToast && <div className="toast job-toast" role="status" onClick={() => useJobs.getState().set({ toast: null })}>{jobToast}</div>}
     </div>
   );

@@ -6,6 +6,27 @@ export interface BundleInfo {
   device?: { label: string; name: string } | null; weights_file?: string | null; model?: { class: string; total_params: number | null } | null;
 }
 export interface ProjectRef { id: string; name: string; tier?: number | null; root?: string | null; entry?: string | null; bundle?: BundleInfo | null }
+export type FrameworkId = "pytorch" | "tensorflow" | "jax";
+export type InputKind = "image" | "seq" | "tokens" | "vec" | "nodes";
+export interface ScratchLayer { id: string; type: string; params: Record<string, unknown>; residual?: boolean; repeat?: number; name?: string | null }
+export interface ScratchSpec {
+  format?: "archlens-scratch"; version?: number; name: string; framework: FrameworkId;
+  input: { kind: InputKind; dims: number[]; vocab_size?: number | null }; layers: ScratchLayer[];
+}
+export interface ScratchParam { name: string; kind: "int" | "float" | "bool" | "choice"; default: unknown; choices: string[]; min: number | null; help: string }
+export interface ScratchBlock { type: string; label: string; group: string; help: string; accepts: InputKind[]; params: ScratchParam[] }
+export interface ScratchCatalog {
+  frameworks: { id: FrameworkId; label: string; note: string; analyzable: boolean; file: string }[];
+  kinds: { id: InputKind; label: string }[]; blocks: ScratchBlock[];
+  starters: { id: string; label: string; help: string; input: ScratchSpec["input"] }[];
+}
+export interface ScratchLayerReport { id: string; type: string; label: string; out: string | null; out_kind: InputKind | null; params: number | null; error: string | null; attr: string }
+export interface ScratchReport {
+  ok: boolean; errors: string[]; input: string; output: string | null; total_params: number | null;
+  params_note: string | null; layers: ScratchLayerReport[]; code: string | null; file: string;
+}
+export interface ScratchSaved { folder: string; files: string[]; entry: string; analyzable: boolean; project?: string }
+
 export interface FsEntry { name: string; kind: "dir" | "py" | "file"; package?: boolean; size?: number }
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 export interface Job {
@@ -78,6 +99,20 @@ const p = (pid: string) => `/api/projects/${encodeURIComponent(pid)}`;
 
 export const api = {
   meta: () => fetch("/api/meta").then(j<Meta>),
+  scratchCatalog: (framework: FrameworkId) => fetch(`/api/scratch/catalog?framework=${framework}`).then(j<ScratchCatalog>),
+  scratchStarter: (starter: string, name: string, framework: FrameworkId) =>
+    fetch("/api/scratch/starter", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ starter, name, framework }) }).then(j<ScratchSpec>),
+  scratchCheck: (spec: ScratchSpec, signal?: AbortSignal) =>
+    fetch("/api/scratch/check", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(spec), signal })
+      .then(j<ScratchReport>),
+  scratchDefaultFolder: (name: string) => fetch(`/api/scratch/default-folder?name=${encodeURIComponent(name)}`).then(j<{ folder: string }>),
+  scratchSave: (spec: ScratchSpec, folder: string, overwrite: boolean, open: boolean) =>
+    fetch("/api/scratch/save", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ spec, folder, overwrite, open }) }).then(j<ScratchSaved>),
+  scratchLoad: (path: string) =>
+    fetch("/api/scratch/load", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) })
+      .then(j<ScratchSpec>),
   browse: (path?: string, kind: "py" | "weights" = "py") =>
     fetch(`/api/fs/browse?${new URLSearchParams({ ...(path ? { path } : {}), kind })}`).then(j<FsListing>),
   submitJob: (pid: string, kind: "weights" | "profile", params: Record<string, unknown>) =>
