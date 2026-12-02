@@ -441,4 +441,4 @@ tests/            per-tier, editor, exporter, jobs, bundle, CLI and builder test
 
 ## License
 
-Apache License 2.0 (as declared in `pyproject.toml`).
+MIT License  (as declared in `pyproject.toml`).
