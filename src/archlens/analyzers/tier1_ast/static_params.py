@@ -76,6 +76,18 @@ def leaf_params(inst: Inst) -> int | None:
             n_attn, n_norm = (2, 3) if name == "TransformerDecoderLayer" else (1, 2)
             ffn = d * ff + ff + ff * d + d if b else 2 * d * ff
             return n_attn * attn + ffn + n_norm * 2 * d
+        if name in ("LSTM", "GRU", "RNN"):
+            if _get(p, "proj_size", 0):
+                return None  # projected LSTMs: leave to Tier 2
+            i, h = _get(p, "input_size"), _get(p, "hidden_size")
+            layers, b = _get(p, "num_layers", 1), _get(p, "bias", True)
+            dirs = 2 if _get(p, "bidirectional", False) else 1
+            g = {"LSTM": 4, "GRU": 3, "RNN": 1}[name]
+            total = 0
+            for layer in range(layers):
+                x = i if layer == 0 else h * dirs
+                total += dirs * (g * h * (x + h) + (2 * g * h if b else 0))
+            return total
         if name == "PReLU":
             return _get(p, "num_parameters", 1)
     except TypeError:

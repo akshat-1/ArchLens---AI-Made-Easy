@@ -36,7 +36,7 @@ FRAMEWORKS: dict[str, dict[str, Any]] = {
             "note": "Generates a flax.linen Module. ArchLens analysis is PyTorch-only."},
 }
 Kind = Literal["image", "seq", "tokens", "vec", "nodes"]
-KIND_LABEL = {"image": "an image (H, W, C)", "seq": "a sequence (T, D)", "tokens": "token ids (T)",
+KIND_LABEL = {"image": "an image (channels × height × width)", "seq": "a sequence (T, D)", "tokens": "token ids (T)",
               "vec": "a vector (D)", "nodes": "node features (N, D)"}
 
 
@@ -100,6 +100,7 @@ class Block:
     accepts: tuple[str, ...]  # input kinds
     help: str = ""
     frameworks: tuple[str, ...] = ("pytorch", "tensorflow", "jax")
+    template: str | None = None  # PyTorch library block (archlens.editor.blocks / managed_synth)
 
 
 def P(name: str, kind: str, default: Any, *choices: str, min: float | None = None, help: str = "") -> Param:  # noqa: A002
@@ -157,6 +158,81 @@ BLOCKS: dict[str, Block] = {b.type: b for b in [
     Block("GraphSAGE", "GraphSAGE", "Graph", (P("units", "int", 64, min=1),), ("nodes",),
           "self + mean of neighbours"),
 ]}
+
+# PyTorch-only blocks re-used from the Edit page's tested library. All keep their input shape except
+# AttentionPool (sequence -> vector) and ConvNormAct (new channel count, optional stride).
+_LIB_SKIP = {"SelfAttention", "TransformerBlock", "SinusoidalPositionalEncoding", "LearnedPositionalEmbedding"}
+_LIB_REQUIRED = {"hidden": 256, "out_channels": 64}
+_LIB_HELP = {"hidden": "hidden width", "out_channels": "output channels", "k": "neighbours when no adjacency is given",
+             "num_layers": "stacked layers", "reduction": "channel squeeze factor", "expand": "expansion ratio",
+             "p": "drop probability for the whole residual branch"}
+
+
+def _lib_accepts(group: str, layout: str, name: str) -> tuple[str, ...]:
+    if layout == "channels":
+        return ("image",)
+    if group == "Graph":
+        return ("nodes",)
+    if group in ("Attention", "Transformer", "Recurrent"):
+        return ("seq",)
+    if name == "DropPath":
+        return FLOAT_KINDS
+    return ("seq", "vec", "nodes")
+
+
+def _library() -> list[Block]:
+    from archlens.editor.managed_synth import TEMPLATES
+
+    out = []
+    for name, t in TEMPLATES.items():
+        if name in _LIB_SKIP:
+            continue
+        params = []
+        for pname, default in t.params.items():
+            if pname == t.dim_in:
+                continue
+            d = _LIB_REQUIRED.get(pname, default)
+            kind = "bool" if isinstance(d, bool) else "float" if isinstance(d, float) else "int"
+            params.append(P(pname, kind, d, min=0.0 if kind == "float" else (None if kind == "bool" else 1),
+                            help=_LIB_HELP.get(pname, "")))
+        out.append(Block(name, t.title, f"Blocks · {t.group}", tuple(params),
+                         _lib_accepts(t.group, t.layout, name), t.description, ("pytorch",), name))
+    return out
+
+
+BLOCKS.update({b.type: b for b in _library()})
+
+
+def _lib_args(block: Block, p: dict[str, Any], x: Shape) -> dict[str, Any]:
+    from archlens.editor.managed_synth import TEMPLATES
+
+    t = TEMPLATES[block.template or block.type]
+    args = {t.dim_in: x.feat} if t.dim_in else {}
+    return {**args, **p}
+
+
+_LIB_PARAMS: dict[tuple[str, tuple[tuple[str, Any], ...]], int | None] = {}
+
+
+def lib_param_count(name: str, args: dict[str, Any]) -> int | None:
+    """Exact parameter count of a library block, read statically by ArchLens's own Tier 1 analyzer."""
+    key = (name, tuple(sorted(args.items())))
+    if key not in _LIB_PARAMS:
+        import tempfile
+        from pathlib import Path
+
+        from archlens.analyzers.tier1_ast.analyze import analyze_tier1
+        from archlens.editor.managed_synth import TEMPLATES, render_class
+
+        call = ", ".join(f"{k}={v!r}" for k, v in args.items())
+        src = ("import torch\nimport torch.nn as nn\n\n\n" + render_class(TEMPLATES[name], name, "nn")
+               + f"\n\nclass Probe(nn.Module):\n    def __init__(self):\n        super().__init__()\n"
+               f"        self.b = {name}({call})\n\n    def forward(self, x):\n        return self.b(x)\n")
+        with tempfile.TemporaryDirectory(prefix="archlens-probe-") as d:
+            (Path(d) / "probe.py").write_text(src, encoding="utf-8")
+            meta = analyze_tier1(Path(d), "probe.py:Probe").ir.model_meta
+        _LIB_PARAMS[key] = meta.total_params if meta else None
+    return _LIB_PARAMS[key]
 
 
 # ----------------------------------------------------------------------------- shapes
@@ -290,6 +366,25 @@ def apply(block: Block, p: dict[str, Any], x: Shape, inp: InputSpec) -> tuple[Sh
         return Shape("nodes", (d[0], p["units"])), d[1] * p["units"] + p["units"]
     if t == "GraphSAGE":
         return Shape("nodes", (d[0], p["units"])), 2 * d[1] * p["units"] + p["units"]
+    if block.template:
+        args = _lib_args(block, p, x)
+        n = lib_param_count(block.template, args) or 0
+        if t == "AttentionPool":
+            if d[1] % p["num_heads"]:
+                raise ShapeError(f"width {d[1]} is not divisible by {p['num_heads']} heads")
+            return Shape("vec", (d[1],)), n
+        if t == "ConvNormAct":
+            c, h, w = d
+            if p["kernel_size"] % 2 == 0:
+                raise ShapeError("kernel_size must be odd (the block pads by kernel_size // 2)")
+            s = p["stride"]
+            return Shape("image", (p["out_channels"], math.ceil(h / s), math.ceil(w / s))), n
+        for key in ("num_heads",):
+            if key in p and d[-1] % p[key]:
+                raise ShapeError(f"width {d[-1]} is not divisible by {p[key]} heads")
+        if "top_k" in p and p["top_k"] > p.get("num_experts", p["top_k"]):
+            raise ShapeError("top_k cannot exceed num_experts")
+        return x, n
     raise ShapeError(f"unknown block {t}")
 
 
@@ -329,7 +424,14 @@ SHORT = {"Dense": "fc", "Activation": "act", "Dropout": "drop", "Flatten": "flat
          "AvgPool2D": "avgpool", "MaxPool1D": "pool1d_", "GlobalAvgPool": "gap", "GlobalMaxPool": "gmp",
          "Upsample2D": "up", "Embedding": "embed", "PositionalEmbedding": "pos", "LSTM": "lstm", "GRU": "gru",
          "SimpleRNN": "rnn", "SelfAttention": "attn", "TransformerBlock": "block", "GraphConv": "gcn",
-         "GraphSAGE": "sage"}
+         "GraphSAGE": "sage",
+         # library blocks
+         "ResidualBlock": "res", "PreNormTransformer": "block", "SwiGLUMLP": "swiglu", "ConvNormAct": "conv_bn",
+         "SEBlock": "se", "LinearAttention": "attn", "AttentionPool": "attn_pool", "MLP": "mlp", "GEGLU": "geglu",
+         "MixtureOfExperts": "moe", "ResNetBasicBlock": "res_block", "ResNetBottleneck": "bottleneck",
+         "DepthwiseSeparableConv": "dwconv", "MBConv": "mbconv", "ConvNeXtBlock": "convnext", "LSTMBlock": "lstm",
+         "GRUBlock": "gru", "RNNBlock": "rnn", "GCNLayer": "gcn", "GATLayer": "gat", "GraphSAGELayer": "sage",
+         "EdgeConv": "edgeconv", "DropPath": "drop_path"}
 
 
 def attr_names(spec: ModelSpec) -> dict[str, str]:
@@ -341,9 +443,10 @@ def attr_names(spec: ModelSpec) -> dict[str, str]:
         if layer.name and layer.name.isidentifier() and layer.name not in used:
             base = layer.name
         else:
-            stem = SHORT.get(layer.type, layer.type.lower())
+            stem = SHORT.get(layer.type) or re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", layer.type).lower() + "_"
             if layer.repeat > 1:
-                stem = {"block": "blocks", "attn": "attn_layers", "fc": "fc_layers"}.get(stem, stem + "_stack")
+                stem = {"block": "blocks", "attn": "attn_layers", "fc": "fc_layers", "res_block": "res_blocks",
+                        "convnext": "convnext_blocks", "mbconv": "mbconv_blocks"}.get(stem, stem + "_stack")
             counts[stem] = counts.get(stem, 0) + 1
             base = f"{stem}{counts[stem]}"
             while base in used:

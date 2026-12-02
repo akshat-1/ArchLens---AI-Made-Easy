@@ -51,8 +51,12 @@ HELPERS: dict[str, str] = {
 
             def __init__(self, cell: str, in_dim: int, units: int, bidirectional: bool, return_sequences: bool):
                 super().__init__()
-                rnn = {"LSTM": nn.LSTM, "GRU": nn.GRU, "SimpleRNN": nn.RNN}[cell]
-                self.rnn = rnn(in_dim, units, batch_first=True, bidirectional=bidirectional)
+                if cell == "LSTM":
+                    self.rnn = nn.LSTM(in_dim, units, batch_first=True, bidirectional=bidirectional)
+                elif cell == "GRU":
+                    self.rnn = nn.GRU(in_dim, units, batch_first=True, bidirectional=bidirectional)
+                else:
+                    self.rnn = nn.RNN(in_dim, units, batch_first=True, bidirectional=bidirectional)
                 self.return_sequences = return_sequences
 
             def forward(self, x):
@@ -87,14 +91,18 @@ HELPERS: dict[str, str] = {
         ''',
     "GlobalPool": '''
         class GlobalPool(nn.Module):
-            """Average / max over every axis between batch and features."""
+            """Global average / max pooling: (B, C, H, W) -> (B, C), or (B, T, D) / (B, N, D) -> (B, D)."""
 
-            def __init__(self, mode: str, dims: tuple):
+            def __init__(self, mode: str, image: bool):
                 super().__init__()
-                self.mode, self.dims = mode, dims
+                if image:
+                    self.pool = nn.AdaptiveAvgPool2d(1) if mode == "avg" else nn.AdaptiveMaxPool2d(1)
+                else:
+                    self.pool = nn.AdaptiveAvgPool1d(1) if mode == "avg" else nn.AdaptiveMaxPool1d(1)
+                self.image = image
 
             def forward(self, x):
-                return x.mean(self.dims) if self.mode == "avg" else x.amax(self.dims)
+                return self.pool(x if self.image else x.transpose(1, 2)).flatten(1)
         ''',
 }
 
@@ -143,8 +151,7 @@ def _module(block: Block, p: dict[str, Any], x: Shape, helpers: set[str], templa
         return f"SeqMaxPool1d({p['pool']})"
     if t in ("GlobalAvgPool", "GlobalMaxPool"):
         helpers.add("GlobalPool")
-        dims = (2, 3) if x.kind == "image" else (1,)
-        return f"GlobalPool(\"{'avg' if 'Avg' in t else 'max'}\", {dims})"
+        return f"GlobalPool(\"{'avg' if 'Avg' in t else 'max'}\", image={x.kind == 'image'})"
     if t == "Upsample2D":
         return f"nn.Upsample(scale_factor={p['scale']}, mode=\"nearest\")"
     if t == "Embedding":
@@ -168,6 +175,11 @@ def _module(block: Block, p: dict[str, Any], x: Shape, helpers: set[str], templa
     if t in ("GraphConv", "GraphSAGE"):
         helpers.add(t)
         return f"{t}({d[1]}, {p['units']})"
+    if block.template:
+        from archlens.scratch.model import _lib_args
+
+        templates.add(block.template)
+        return f"{block.template}({', '.join(f'{k}={v!r}' for k, v in _lib_args(block, p, x).items())})"
     raise AssertionError(t)
 
 
@@ -197,7 +209,8 @@ def generate(spec: ModelSpec) -> str:
         attr = names[layer.id]
         expr = (f"nn.Embedding({spec.input.vocab_size}, {p['dim']})" if block.type == "Embedding"
                 else _module(block, p, x, helpers, templates))
-        args = "x, adj" if block.type in ("GraphConv", "GraphSAGE") else "x"
+        graph_layer = block.type in ("GraphConv", "GraphSAGE") or (block.group.startswith("Graph") and block.template)
+        args = "x, adj" if graph_layer else "x"
 
         def call(m: str, args: str = args) -> str:
             return f"{m}({args})"

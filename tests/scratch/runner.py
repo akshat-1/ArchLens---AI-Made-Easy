@@ -24,7 +24,7 @@ def expected_shape(spec: ModelSpec) -> tuple[int, ...]:
 
 def run_all(framework: str, python: str, tmp: Path) -> list[str]:
     bad = []
-    for name, d in all_designs().items():
+    for name, d in all_designs(framework).items():
         spec = ModelSpec.model_validate({"name": "Net", "framework": framework, **d})
         res, _ = check(spec)
         f = tmp / f"{framework}_{name}.py"

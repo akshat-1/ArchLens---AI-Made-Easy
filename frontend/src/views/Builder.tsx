@@ -320,7 +320,10 @@ function SaveDialog({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [saved, setSaved] = useState<ScratchSaved | null>(null);
-  useEffect(() => { if (spec) api.scratchDefaultFolder(spec.name).then((r) => setFolder(r.folder)).catch(() => {}); }, [spec]);
+  const name = spec?.name;
+  useEffect(() => {
+    if (name) api.scratchDefaultFolder(name).then((r) => setFolder((cur) => cur || r.folder)).catch(() => {});
+  }, [name]);
   if (!spec) return null;
   const fw = catalog?.frameworks.find((f) => f.id === spec.framework);
 
