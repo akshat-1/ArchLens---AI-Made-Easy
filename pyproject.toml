@@ -8,8 +8,8 @@ dynamic = ["version"]
 description = "Local-first visual analyzer, profiler, paper-figure generator and bidirectional editor for PyTorch architectures."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
-authors = [{ name = "ArchLens contributors" }]
+license = { text = "MIT" }
+authors = [{ name = "Akshat Porwal" }]
 keywords = ["pytorch", "visualization", "architecture", "profiling", "static-analysis"]
 classifiers = [
   "Programming Language :: Python :: 3",
