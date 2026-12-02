@@ -122,21 +122,24 @@ def scrub_paths(obj: Any, repo: Path | None) -> Any:
     import os
     import re
 
-    root = str(repo.resolve()) if repo else None
+    # bundles always store "/" separators, whichever OS made them
+    roots = sorted({str(repo), str(repo.resolve())}, key=len, reverse=True) if repo else []
     home = str(Path.home())
     pat = re.compile(r"(?:[A-Za-z]:)?[/\\][^\s'\"`:,;()<>|]+")
+    absolute = re.compile(r"^(?:[A-Za-z]:)?[/\\]")  # also "/opt/x" on Windows (not isabs there on 3.13+)
 
     def fix_path(p: str) -> str:
-        if root and (p == root or p.startswith(root + os.sep) or p.startswith(root + "/")):
-            return p[len(root):].lstrip("/\\") or "."
+        for root in roots:
+            if p == root or p.startswith(root + os.sep) or p.startswith(root + "/"):
+                return p[len(root):].lstrip("/\\").replace("\\", "/") or "."
         if p.startswith(home):
-            return "~" + p[len(home):]
+            return "~" + p[len(home):].replace("\\", "/")
         return p
 
     def fix(s: str) -> str:
-        if os.path.isabs(s) and "\n" not in s and " " not in s:
+        if absolute.match(s) and "\n" not in s and " " not in s:
             rel = fix_path(s)
-            return rel if rel != s else Path(s).name
+            return rel if rel != s else s.replace("\\", "/").rsplit("/", 1)[-1]
         return pat.sub(lambda m: fix_path(m.group(0)), s)
 
     if isinstance(obj, str):

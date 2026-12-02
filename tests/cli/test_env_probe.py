@@ -2,7 +2,13 @@ import sys
 
 import pytest
 
-from archlens.env_probe import LocalGpu, probe_interpreter, scan_environments, torch_index_url
+from archlens.env_probe import (
+    LocalGpu,
+    _venv_python,
+    probe_interpreter,
+    scan_environments,
+    torch_index_url,
+)
 
 pytestmark = pytest.mark.notorch
 
@@ -18,9 +24,12 @@ def test_probe_missing_interpreter():
 
 
 def test_scan_finds_active_and_repo_venvs(tmp_path, monkeypatch):
-    venv = tmp_path / "proj" / ".venv" / "bin"
-    venv.mkdir(parents=True)
-    (venv / "python").symlink_to(sys.executable)
+    py = _venv_python(tmp_path / "proj" / ".venv")  # bin/python, or Scripts\\python.exe on Windows
+    py.parent.mkdir(parents=True)
+    if sys.platform == "win32":
+        py.write_bytes(b"")  # symlinks need admin rights on Windows; scanning only checks the file exists
+    else:
+        py.symlink_to(sys.executable)
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)
     monkeypatch.delenv("CONDA_PREFIX", raising=False)
     found = scan_environments(tmp_path / "proj")
