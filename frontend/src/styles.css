@@ -412,3 +412,9 @@ pre.code { background: var(--code-bg); border: 1px solid var(--border); border-r
 .nm-dim { display: grid; gap: 2px; font-size: 11px; color: var(--muted); }
 .nm-dim input { width: 96px; }
 .nm-load summary { cursor: pointer; color: var(--muted); margin-bottom: 6px; }
+
+/* crowded header (report + many badges): never wrap buttons, truncate long badges */
+.topbar { min-width: 0; }
+.topbar > .btn, .topbar > .select, .topbar > .badge, .topbar .tabs button { white-space: nowrap; flex: none; }
+.topbar > .badge.report-badge { flex: 0 1 auto; min-width: 0; max-width: 300px; overflow: hidden; text-overflow: ellipsis; display: inline-block; }
+.topbar > .select { max-width: 240px; }

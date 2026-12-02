@@ -48,10 +48,12 @@ export function App() {
           </select>
         ) : meta?.projects[0] && <span className="badge" title={meta.projects[0].root ?? undefined}>{meta.projects[0].name}</span>}
         {meta && !meta.read_only && (
-          <>
-            <button className="btn" onClick={() => setOpenOpen(true)} title="Analyze another model file or repo">Open model…</button>
-            <button className="btn" onClick={() => setNewOpen(true)} title="Build a new architecture block by block (PyTorch, TensorFlow or JAX)">New model…</button>
-          </>
+          <button className="btn" onClick={() => setOpenOpen(true)} title="Analyze another model file or repo">Open model…</button>
+        )}
+        {meta && (
+          <button className="btn" onClick={() => setNewOpen(true)}
+            title={meta.read_only ? "Design a model block by block (saving is off in this read-only session)"
+              : "Build a new architecture block by block (PyTorch, TensorFlow or JAX)"}>New model…</button>
         )}
         <nav className="tabs">
           {tabs.map(([id, label, enabled]) => (
@@ -66,7 +68,7 @@ export function App() {
         {nWarn > 0 && <span className="badge warning">{nWarn} warning{nWarn > 1 ? "s" : ""}</span>}
         {meta?.read_only && <span className="badge" title="Demo session: files are not modified">read-only</span>}
         {bundle ? (
-          <span className="badge accent" title={[`Report bundle ${bundle.file}`, `ArchLens ${bundle.archlens_version}`,
+          <span className="badge accent report-badge" title={[`Report bundle ${bundle.file}`, `ArchLens ${bundle.archlens_version}`,
             bundle.torch_version ? `torch ${bundle.torch_version}` : "", bundle.weights_file ? `weights ${bundle.weights_file}` : ""]
             .filter(Boolean).join("\n")}>
             report{bundle.device ? ` · measured on ${bundle.device.label}` : ""}</span>

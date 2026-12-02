@@ -1,265 +1,444 @@
+<div align="center">
+
 # ArchLens
 
-Local-first visual analyzer, profiler, paper-figure generator and bidirectional editor for
-PyTorch architectures.
+**See, check, measure and edit PyTorch architectures — locally, from your own code.**
 
-![A 4-tier report: measured latency heatmap with static, traced, weight and profiling data for the selected block](docs/img/latency-heatmap.png)
+[![CI](https://github.com/akshat-1/ArchLens---AI-Made-Easy/actions/workflows/ci.yml/badge.svg)](https://github.com/akshat-1/ArchLens---AI-Made-Easy/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-3776AB?logo=python&logoColor=white)
+![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
+![PyTorch](https://img.shields.io/badge/PyTorch-analysis%20%26%20codegen-EE4C2C?logo=pytorch&logoColor=white)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
-ArchLens reads your PyTorch repo and shows the model as an interactive graph. It works in four
-tiers, each optional and each adding detail:
+[Features](#features) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Development](#development)
+
+![The 4-tier report: measured latency heatmap with static, traced, weight and profiling data for the selected block](docs/img/latency-heatmap.png)
+
+</div>
+
+ArchLens reads a PyTorch repo and draws the model as an interactive graph — **without running
+your code** for the first tier. Add a Python environment with torch and it traces exact shapes on a
+zero-memory meta device, checks checkpoint weights, and profiles real latency and memory on your
+CPU or GPU. It exports paper-ready figures, edits the architecture back into your source
+(comment-preserving), builds new models block by block, packs everything into a shareable report,
+and comments architecture diffs on pull requests.
+
+Everything runs on your machine. ArchLens itself never imports torch and never installs anything
+into your environments.
+
+## Contents
+
+- [Features](#features)
+- [Screenshots](#screenshots)
+- [Installation](#installation)
+  - [Requirements](#requirements)
+  - [Linux](#linux) · [macOS](#macos) · [Windows](#windows)
+  - [Enable Tiers 2–4 (a torch environment)](#enable-tiers-24-a-torch-environment)
+- [Usage](#usage)
+- [Configuration](#configuration)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+- [Project layout](#project-layout)
+- [License](#license)
+
+## Features
+
+ArchLens works in four tiers. Each is optional and each adds detail:
 
 | Tier | Needs | Gives you |
 |---|---|---|
-| 1 · static | nothing (no torch, no code is run) | graph, hyperparameter provenance, training recipe, ML lints |
-| 2 · meta trace | a Python with torch, **zero memory** | exact shapes, params, FLOPs, roofline |
-| 3 · weights | a checkpoint | NaN/dead units, spectral health, drift, key remap |
-| 4 · hardware | a CPU or GPU | latency, memory, max batch, gradients, quantization, compile/ONNX |
-
-It also exports paper-ready figures, edits the architecture back into your code
-(comment-preserving), writes portable report bundles, and comments architecture diffs on PRs.
-
-## 60-second tour
-
-```bash
-pip install archlens          # or: uvx archlens demo
-archlens demo                 # example repos + a 4-tier report, no torch or GPU needed
-archlens inspect path/to/repo # your own model
-```
+| **1 · static** | nothing (no torch, no code is run) | graph, hyperparameter provenance, training recipe, ML lints |
+| **2 · meta trace** | a Python with torch, **zero memory** | exact shapes, parameters, FLOPs, roofline |
+| **3 · weights** | a checkpoint | NaN/dead units, spectral health, drift, key remapping |
+| **4 · hardware** | a CPU or GPU | latency, memory, max batch, gradients, quantization, compile/ONNX |
 
 | | |
 |---|---|
-| ![Static analysis and ML lints](docs/img/inspect.png) | ![Remap Workbench and weight health](docs/img/lab-weights.png) |
-| ![Profiling results](docs/img/lab-profile.png) | ![Edit page](docs/img/edit.png) |
+| 🔎 **Inspect** | Collapsible graph with ×N repeated blocks, colour-by metrics, click-to-source (`__init__` and `forward()` side by side), and every hyperparameter traced to its literal, config key, dataclass default or argparse default. |
+| 🩺 **Lint & drift audit** | 13 ML-specific checks, e.g. layers never used, missing `model.eval()`, weight decay on norms, train/eval preprocessing drift, host syncs inside `forward()` ([full list](#lint-codes)). |
+| 📈 **Training recipe** | Optimizers and param groups, LR schedulers with analytical curves, composite losses, AMP, gradient clipping, frozen modules. |
+| 🧮 **Exact shapes (Tier 2)** | Builds the model on PyTorch's `meta` device with FakeTensors: exact parameters, per-layer shapes, FLOPs, activation memory, receptive field and a roofline for common GPUs — without allocating a single weight. |
+| ⚖️ **Weights (Tier 3)** | `.safetensors`, `.pt/.pth/.ckpt` (safe `weights_only` loading) and `.onnx`: NaN/Inf, dead units, outliers, spectral norm, effective rank, ESD α, checkpoint drift, and a **Remap Workbench** that writes `remap_state_dict()` for you. |
+| ⏱️ **Profiling (Tier 4)** | Per-layer forward/backward latency, peak memory, max batch search, activation checkpointing trade-off, gradient norms, bf16/fp16 drift, INT8/INT4/FP8 sensitivity, `torch.compile` graph breaks and ONNX export checks. |
+| 📄 **Paper Export Studio** | Macro/module/op views, zoom callouts, colour-blind-safe presets, tight-cropped **SVG / PDF / PNG** and a LaTeX `booktabs` table — from the dashboard or headless. |
+| ✏️ **Edit page** | Drop blocks onto any wire (attention, transformer, MLP/MoE, ResNet/MBConv/ConvNeXt, LSTM/GRU, GCN/GAT, …), edit parameters, delete and reorder. Every edit is verified on a shadow copy before your files change, written surgically, and revertible in one click. |
+| 🧱 **Start from scratch** | Build a new model block by block with live shapes and parameter counts, then save runnable **PyTorch**, **TensorFlow/Keras** or **JAX/Flax** code. PyTorch models open straight into the full analysis. |
+| 📦 **Report bundles** | Analyze on a GPU server, open the result anywhere: one small, deterministic, path-scrubbed `.archlens` file. |
+| 🔀 **PR architecture diffs** | `archlens ci-diff` reports module, hyperparameter, lint, parameter, memory and FLOP changes as a Markdown PR comment. |
+| 🌗 **Light / dark theme** | Follows your OS, or pick one; the choice is remembered. |
 
-> **Status: `v1.0`.** All four tiers, the dashboard, Paper Export Studio, the Edit page, report
-> bundles and `ci-diff` work. Design notes: `docs/ADR-001.md`; the original brief:
-> `archlens_ai_agent_specification.md`.
+## Screenshots
 
-## What works today
+| Static analysis and ML lints | Training recipe with LR curve |
+|---|---|
+| ![Inspect view with the Issues tab](docs/img/inspect.png) | ![Recipe tab: optimizer groups, LR schedule, losses](docs/img/recipe.png) |
+| **Roofline: compute- vs memory-bound blocks** | **Remap Workbench and weight health** |
+| ![Roofline tab for an A100](docs/img/roofline.png) | ![Lab: checkpoint key matching and weight health](docs/img/lab-weights.png) |
+| **Measured latency and memory** | **Paper Export Studio** |
+| ![Lab: profiling results](docs/img/lab-profile.png) | ![Paper Studio figure preview](docs/img/paper-studio.png) |
+| **Edit page with the block library** | **Dark theme** |
+| ![Edit page palette and graph](docs/img/edit.png) | ![Latency heatmap in dark mode](docs/img/dark.png) |
 
-- **Architecture graph without running anything.**
-  - Finds `nn.Module` classes, `Sequential`/`ModuleList`/`ModuleDict`, residual adds and concats.
-  - Repeated blocks are shown once with a ×N count.
-  - Hyperparameters are traced back to their source: a literal, a YAML/TOML/JSON config key, a dataclass default or an argparse default.
-- **Training recipe:** optimizers and their param groups, LR schedulers (with analytical LR curves),
-  losses including weighted sums, AMP, gradient clipping and frozen modules.
-- **ML linter and train-vs-eval drift audit:**
+**Start from scratch** — pick a framework and a starter, build block by block, read the generated code:
 
-  | Code | Problem |
-  |---|---|
-  | `UNUSED_LAYER` | Layer declared but never used in `forward()` |
-  | `MISSING_SUPER_INIT` | `super().__init__()` is never called |
-  | `PLAIN_CONTAINER_MODULES` | Modules stored in a plain list/dict, so they're never registered |
-  | `INPLACE_ON_RESIDUAL` | In-place op overwrites a tensor the skip connection still uses |
-  | `NORM_WEIGHT_DECAY` | Weight decay applied to norm weights and biases |
-  | `MISSING_EVAL_MODE` | Evaluation runs without `model.eval()` |
-  | `MISSING_NO_GRAD` | Evaluation runs with autograd on |
-  | `PREPROC_DRIFT` | Train and eval preprocessing differ |
-  | `SCHED_STEP_PER_MICROBATCH` | Scheduler steps every micro-batch under gradient accumulation |
-  | `BN_WITHOUT_SYNCBN_DDP` | BatchNorm under DDP without SyncBatchNorm |
-  | `FORWARD_HOST_SYNC` | `.item()`, `.cpu()` or `.numpy()` inside `forward()` |
-  | `FORWARD_PRINT` | `print()` of a tensor inside `forward()` |
-  | `DATA_DEPENDENT_BRANCH` | `if`/`while` on tensor values inside `forward()` |
+| | |
+|---|---|
+| ![New model dialog](docs/img/new-model.png) | ![Builder: layer stack with live shapes](docs/img/builder.png) |
 
-- **Dashboard** (`archlens inspect <repo>` / `archlens demo`):
-  - **Inspect view.** A collapsible graph with ×N blocks, color-by, click-to-source with
-    `__init__` and `forward()` side by side, and parameter provenance chips.
-  - **Side tabs.** Training recipe with LR curve, diagnostics, and git status/diff.
-  - **Light / dark / auto theme** (header button; auto follows your OS and the choice is remembered).
-  - **Open model…** Browse to any `.py` file, pick the `nn.Module` class (the top-level model is
-    suggested) and analyze it next to the current project. The repo root is guessed from the
-    package layout and can be changed. `archlens inspect path/to/model.py` does the same from the CLI.
-- **Paper Export Studio** (dashboard tab, or headless `archlens export`):
-  - **Views.** Macro, module and detailed-op views. Macro view adds a zoom callout that expands one block.
-  - **Look.** A clutter filter, orthogonal routing with outer rails for skip connections, and the
-    `neurips_pastel` / `okabe_ito` / `grayscale` presets with sans or serif type.
-  - **Labels.** Double-click a node to relabel it. Labels are saved to `.archlens.layout.json`;
-    your code is never changed.
-  - **Formats.** Tight-cropped SVG and PDF, PNG at 300 or 600 DPI, and a LaTeX `booktabs` table.
+![Builder code tab: the generated model.py](docs/img/builder-code.png)
 
-- **Tier 2: exact shapes without using memory** (needs a Python with torch; see below).
-  - Builds your model on PyTorch's `meta` device and runs `forward()` on FakeTensors. No real
-    weights or activations are ever allocated, on CPU or GPU.
-  - Adds exact parameter counts, per-layer input/output shapes, FLOPs, activation memory and the
-    receptive field. Loops over `nn.ModuleList`s are unrolled exactly.
-  - An input-size sweep catches encoder–decoder skip misalignment (e.g. a U-Net that breaks at 65 px).
-  - **Roofline tab:** pick a GPU (RTX 3060/4090, V100, A100, H100, Jetson Orin, Apple M3 Max) and a
-    batch size to see which blocks are compute- vs memory-bound and how much memory activation
-    checkpointing would save.
-  - If the worker cannot run (no torch, or your repo imports a package that is missing), you still
-    get the full Tier 1 graph plus a banner saying exactly what to install.
-- **Tier 3: checkpoint weights** (Jobs panel, or `archlens inspect <repo> --weights ckpt.safetensors`).
-  - Reads `.safetensors` (memory-mapped; works even without the `safetensors` package), `.pt` /
-    `.pth` / `.ckpt` (with `weights_only=True`; files that pickle arbitrary objects are refused
-    unless you pass `--allow-unsafe-pickle`) and `.onnx`.
-  - Per tensor: NaN/Inf and zero counts, dead output units, outlier ratio, and SVD-based spectral
-    norm, condition number, effective rank and ESD power-law alpha (on your GPU when there is one).
-  - **Remap Workbench:** matches checkpoint keys to the model (exact, renamed/prefix drift such as
-    `module.` or `_orig_mod.`, shape mismatch, missing, orphan) and writes a copy-pasteable
-    `remap_state_dict()` with input-channel-inflation and head-swap stubs. For `.safetensors` this
-    works without any torch environment.
-  - Compare two checkpoints (`--weights-before`) for per-layer drift: frozen layers that moved,
-    layers that stalled.
-- **Tier 4: real measurements** (Jobs panel or `--tier 4`; CPU, CUDA or Apple MPS):
-  - **Latency & memory:** warmed-up forward/backward time per layer and measured peak memory (CUDA
-    allocator; exact tensor accounting on CPU), plus the GPU allocator timeline.
-  - **Max batch size:** real out-of-memory search on GPU (extrapolated from measured memory on CPU)
-    and the measured memory/time trade-off of activation checkpointing.
-  - **Gradients & mixed precision:** a few real training steps: per-layer gradient norms, dead
-    activations, attention entropy, and per-layer bf16/fp16 drift vs fp32.
-  - **Quantization:** INT8 / INT4 / FP8 fake-quant drift per layer, exported as a keep-list
-    (JSON/YAML).
-  - **Compile & ONNX:** `torch.compile` graph breaks pinned to source lines, ONNX export checked
-    against onnxruntime.
-  - **Effective receptive field** heatmap for image models.
-  - Jobs run in the background with live progress, can be cancelled (the whole process tree is
-    killed, freeing GPU memory), and repeated runs come from a content-addressed cache.
-  - Results colour the graph (latency, memory, gradient flow, dead units, drift, …) and appear in
-    the **Lab** tab.
-- **Edit page** (dashboard tab):
-  - Drag a block onto any wire; the upstream width is filled in for you. The palette has:
-    - **Blocks:**
-      - **Attention:** single-head, multi-head, masked/causal, linear attention, attention pooling.
-      - **Transformer:** encoder and causal (GPT) blocks.
-      - **MLP:** MLP, residual MLP, SwiGLU, GEGLU, top-k Mixture-of-Experts.
-      - **CNN:** ResNet basic and bottleneck, depthwise-separable, MBConv, ConvNeXt, SE, Conv-BN-Act.
-      - **Recurrent:** LSTM, bidirectional LSTM, GRU, RNN.
-      - **Graph:** GCN, GAT, GraphSAGE, EdgeConv. These take node features `(B, N, dim)` and an
-        optional `adj`; without one they build a k-NN graph.
-      - **Other:** sinusoidal and learned positions, DropPath.
-    - **Layers:** 46 built-in `torch.nn` layers (linear, conv 1–3D and transposed, normalization,
-      15 activations, pooling and resampling, dropout, embedding, `TransformerEncoderLayer`).
-    - **Repo:** your own modules.
-  - Blocks are generated as clean classes in a managed region of your file. Each takes one tensor
-    and returns one, needs no extra imports, and traces on the meta device. Search finds a block
-    across all tabs.
-  - The insert dialog warns when a wire's shape can't feed the block, e.g. attention on a 2-D
-    vector instead of tokens.
-  - Edit parameters with their provenance in view. For a value that comes from a config file,
-    choose *update the config globally* or *detach and hardcode it here*.
-  - Delete (with bypass) and reorder blocks, with undo/redo. Mismatched widths turn the wire red,
-    and **Auto-Propagate Dimensions** fixes them.
-  - **Verify & Save** runs 5 checks on a shadow copy (rules such as `embed_dim % num_heads`,
-    patch + re-analysis, a Tier 2 forward shape check, an optional real-hardware benchmark of the
-    current vs the edited code, and a diff with a git-dirty warning). Only then is anything written, atomically, with a snapshot for one-click
-    **Revert last edit**.
-  - Changes are surgical (LibCST + ruamel.yaml): comments, formatting and untouched code stay
-    byte-for-byte identical. Template classes go inside `# archlens:managed:start/end` regions.
+## Installation
 
-## Quick start
+### Requirements
+
+| | Needed for | Notes |
+|---|---|---|
+| **Python 3.10 – 3.13** | everything | ArchLens' own install is small and torch-free. |
+| **Git** | installing from source, `ci-diff` | |
+| **Node.js 20+** | installing from source only | builds the dashboard once; not needed after installation or for PyPI installs. |
+| A Python **with torch** | Tiers 2–4 (optional) | any existing venv/conda env; ArchLens only runs a small stdlib worker in it. |
+
+> **PyPI:** releases are published as `archlens`. Once a release is out, the whole installation is
+> `pipx install archlens` (or `uv tool install archlens`) on every OS and no Node.js is needed.
+> Until then, install from source as below.
+
+The recommended way to install a CLI tool is into its own isolated environment with
+[uv](https://docs.astral.sh/uv/) (`uv tool install`) or [pipx](https://pipx.pypa.io/). Plain
+`pip install .` inside a virtual environment works too.
+
+### Linux
 
 ```bash
-uv sync                                   # dev env (no torch needed)
-uv run archlens init --non-interactive --tier 1
-uv run archlens demo                                 # dashboard: both examples + a 4-tier report
-uv run archlens inspect examples/buggy_cnn          # analyze + open dashboard
-uv run archlens inspect examples/mini_dit --json ir.json   # headless IR
-uv run archlens inspect path/to/repo/model.py       # a single model file (root + class are guessed)
-uv run archlens export examples/mini_dit -o fig.pdf --preset okabe_ito --level macro
-uv run archlens export examples/mini_dit -o table.tex
+# 1. tools (Debian/Ubuntu shown; use your distro's package manager otherwise)
+sudo apt install git nodejs npm          # Node 20+; if your distro's is older, use https://nodejs.org
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 2. get the code and build the dashboard
+git clone https://github.com/akshat-1/ArchLens---AI-Made-Easy.git
+cd ArchLens---AI-Made-Easy
+npm --prefix frontend ci && npm --prefix frontend run build
+
+# 3. install the `archlens` command
+uv tool install .                        # or: pipx install .
+
+# 4. try it
+archlens demo
 ```
 
-PNG export from the CLI needs the optional renderer, installed with `pip install 'archlens[png]'`.
-The dashboard can also rasterize PNGs in the browser.
-
-To use Tiers 2–4, point ArchLens at any interpreter that has torch installed.
-ArchLens never installs anything into it: it runs a small stdlib-only worker there.
+### macOS
 
 ```bash
-uv run archlens config --venv /path/to/venv/bin/python
-uv run archlens inspect path/to/repo --tier 2
+# 1. tools (Homebrew)
+brew install git node uv
+
+# 2. get the code and build the dashboard
+git clone https://github.com/akshat-1/ArchLens---AI-Made-Easy.git
+cd ArchLens---AI-Made-Easy
+npm --prefix frontend ci && npm --prefix frontend run build
+
+# 3. install the `archlens` command
+uv tool install .                        # or: pipx install .
+
+# 4. try it
+archlens demo
 ```
 
-If ArchLens cannot guess your model's inputs, or your model takes a dict/batch, tell it in the
-repo's `.archlens.toml`:
+Works on Apple silicon and Intel Macs. Tier 4 profiles on the Apple GPU (MPS) when your torch build
+supports it.
 
-```toml
-[model]
-input_shapes = { x = [2, 3, 224, 224] }                 # or nested: { "batch.images" = [2, 3, 224, 224] }
-input_dtypes = { tokens = "int64" }
-init_kwargs  = { num_classes = 10 }                     # constructor args static analysis missed
-sweep_sizes  = [225, 256]                               # extra spatial sizes to test
-default_dtype = "bfloat16"                              # normally detected from torch.set_default_dtype(...)
+### Windows
+
+In **PowerShell**:
+
+```powershell
+# 1. tools
+winget install Git.Git OpenJS.NodeJS.LTS astral-sh.uv
+# open a new terminal so the tools are on PATH
+
+# 2. get the code and build the dashboard
+git clone https://github.com/akshat-1/ArchLens---AI-Made-Easy.git
+cd ArchLens---AI-Made-Easy
+npm --prefix frontend ci; npm --prefix frontend run build
+
+# 3. install the `archlens` command
+uv tool install .                        # or: pipx install .
+
+# 4. try it
+archlens demo
 ```
 
-Things ArchLens works out on its own, and tells you about in the Issues tab:
+If `archlens` is not found after installing, run `uv tool update-shell` (or `pipx ensurepath`) and
+open a new terminal.
 
-- **Config objects.** For `__init__(self, config)` (Hugging Face style, nanoGPT, dataclass configs),
-  ArchLens builds the config class from the YAML/JSON/TOML section that matches its fields (e.g. a
-  Hydra `model.yaml`), or from the class defaults. Override single fields with
-  `init_kwargs = { config = { with_encoder = false } }`.
-- **No downloads.** Workers run with `HF_HUB_OFFLINE=1`, so pretrained weights are never fetched
-  during analysis; already-cached ones still load. If a model needs a download, the banner names the
-  switch that turns the pretrained part off.
-- **Repo-local imports.** Script-style folders (`from kernel import ...` next to `model.py`) and
-  packages under a subfolder (`model/tiny_llm`) import as they do when you run the scripts.
-- **Mixture-of-Experts.** Routing that depends on tensor values (`torch.bincount`, `.tolist()`) can't
-  be traced without real data. Shapes and FLOPs are exact up to the first MoE layer, and parameter
-  counts are exact for the whole model.
+### Enable Tiers 2–4 (a torch environment)
 
-ArchLens keeps its local state (Tier 2–4 cache, edit history) in `<repo>/.archlens/`, which
-contains its own `.gitignore`.
+Tier 1 needs nothing else. For exact shapes, weights and profiling, point ArchLens at **any Python
+that has torch** — typically the environment you already train in:
 
-Tier 3 and Tier 4 from the command line:
+| OS | Typical interpreter path |
+|---|---|
+| Linux / macOS | `/path/to/project/.venv/bin/python` |
+| Windows | `C:\path\to\project\.venv\Scripts\python.exe` |
+| conda (any OS) | output of `conda run -n myenv python -c "import sys; print(sys.executable)"` |
 
 ```bash
-uv run archlens inspect path/to/repo --weights runs/ckpt.pt --weights-before runs/ckpt_early.pt
-uv run archlens inspect path/to/repo --tier 4 --profile all --json report.json   # headless
+archlens config --venv /path/to/.venv/bin/python     # remembered globally
+archlens inspect path/to/repo --tier 2               # or let --tier auto pick the best available
 ```
 
-## Report bundles: analyze on a GPU box, look anywhere
+No torch environment yet? Create one with the official command for your platform from
+[pytorch.org/get-started](https://pytorch.org/get-started/locally/), for example:
+
+```bash
+# Linux / Windows with an NVIDIA GPU — CUDA wheels (see pytorch.org for your CUDA version)
+python -m venv torch-env && torch-env/bin/pip install torch          # Windows: torch-env\Scripts\pip
+# CPU only (any OS)
+python -m venv torch-env && torch-env/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+# macOS (Apple silicon uses MPS automatically)
+python3 -m venv torch-env && torch-env/bin/pip install torch
+```
+
+Or let ArchLens do it: `archlens init` detects your GPU (NVIDIA, AMD ROCm or Apple), offers to
+create a venv with the matching torch build, and saves the choice.
+
+ArchLens never installs anything into your environment. It runs a small, stdlib-only worker there
+in a separate process, so your code and its dependencies stay exactly as they are.
+
+## Usage
+
+### Quick start
+
+```bash
+archlens demo                             # example repos + a full 4-tier report (no torch or GPU needed)
+archlens inspect path/to/repo             # analyze your repo and open the dashboard
+archlens inspect path/to/model.py         # a single model file (repo root and class are guessed)
+```
+
+The dashboard opens in your browser at `http://127.0.0.1:8765`. Use **Open model…** to analyze
+another file or repo next to the current one, and **New model…** to start from scratch.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `archlens demo` | Dashboard preloaded with the bundled examples and a 4-tier report. |
+| `archlens inspect <repo \| file.py>` | Analyze and open the dashboard. `--json out.json` for headless output, `--tier 1/2/3/4/auto`, `--weights ckpt`, `--port`, `--no-browser`. |
+| `archlens analyze <repo> -o report.archlens` | Headless analysis (e.g. on a GPU server) into a portable report bundle. |
+| `archlens view report.archlens` | Open a bundle read-only; needs neither the repo nor torch. |
+| `archlens export <repo> -o fig.pdf` | Paper figure (`.svg`, `.pdf`, `.png`) or LaTeX table (`.tex`). |
+| `archlens ci-diff main..HEAD` | Architecture diff between two git refs as Markdown (and an SVG). |
+| `archlens init` | Onboarding: choose or create the torch environment. |
+| `archlens config` | View or change the global settings (`--venv` sets the torch interpreter). |
+
+Run `archlens <command> --help` for every option.
+
+### Inspect and lint
+
+```bash
+archlens inspect examples/buggy_cnn                    # a repo with one example of every bug class
+archlens inspect path/to/repo --json ir.json           # machine-readable graph + diagnostics
+```
+
+<a id="lint-codes"></a>
+
+| Code | Problem |
+|---|---|
+| `UNUSED_LAYER` | Layer declared but never used in `forward()` |
+| `MISSING_SUPER_INIT` | `super().__init__()` is never called |
+| `PLAIN_CONTAINER_MODULES` | Modules stored in a plain list/dict, so they're never registered |
+| `INPLACE_ON_RESIDUAL` | In-place op overwrites a tensor the skip connection still uses |
+| `NORM_WEIGHT_DECAY` | Weight decay applied to norm weights and biases |
+| `MISSING_EVAL_MODE` | Evaluation runs without `model.eval()` |
+| `MISSING_NO_GRAD` | Evaluation runs with autograd on |
+| `PREPROC_DRIFT` | Train and eval preprocessing differ |
+| `SCHED_STEP_PER_MICROBATCH` | Scheduler steps every micro-batch under gradient accumulation |
+| `BN_WITHOUT_SYNCBN_DDP` | BatchNorm under DDP without SyncBatchNorm |
+| `FORWARD_HOST_SYNC` | `.item()`, `.cpu()` or `.numpy()` inside `forward()` |
+| `FORWARD_PRINT` | `print()` of a tensor inside `forward()` |
+| `DATA_DEPENDENT_BRANCH` | `if`/`while` on tensor values inside `forward()` |
+
+### Weights and profiling (Tiers 3–4)
+
+From the dashboard's **Jobs** panel, or the command line:
+
+```bash
+archlens inspect path/to/repo --weights runs/ckpt.pt --weights-before runs/ckpt_early.pt   # health + drift
+archlens inspect path/to/repo --tier 4 --profile all --json report.json                     # headless profiling
+```
+
+- `.safetensors` files are memory-mapped and work even without the `safetensors` package.
+- `.pt/.pth/.ckpt` load with `weights_only=True`; files that pickle arbitrary objects are refused
+  unless you pass `--allow-unsafe-pickle`.
+- Jobs run in the background with live progress, can be cancelled (the whole process tree is
+  stopped, freeing GPU memory), and repeat runs come from a content-addressed cache.
+- Devices: CPU, NVIDIA CUDA and Apple MPS.
+
+### Paper figures
+
+```bash
+archlens export examples/mini_dit -o fig.pdf --preset okabe_ito --level macro
+archlens export examples/mini_dit -o fig.svg
+archlens export examples/mini_dit -o table.tex          # booktabs table with params and FLOPs per block
+```
+
+Presets: `neurips_pastel`, `okabe_ito` (colour-blind safe), `grayscale`; sans or serif type.
+Relabel nodes by double-clicking in Paper Studio — labels live in `.archlens.layout.json`, your
+code is never touched. PNG export from the CLI needs `pip install 'archlens[png]'`; the dashboard
+can rasterize PNGs in the browser without it.
+
+### Edit an existing model
+
+Open the **Edit** tab:
+
+1. Drag a block from the palette onto a wire. The upstream width is filled in, and the dialog warns
+   when the wire's shape can't feed the block.
+2. Change parameters with their provenance in view. For a value from a config file, choose to
+   update the config globally or to detach and hardcode it at this call site.
+3. Delete (with bypass) or reorder blocks; undo/redo as you go. **Auto-Propagate Dimensions** fixes
+   widths that no longer match.
+4. **Verify & Save** checks the edit on a shadow copy (rule checks, re-analysis, a Tier 2 forward
+   shape check, an optional benchmark, and a diff with a git-dirty warning). Only then is anything
+   written — atomically, with one-click **Revert last edit**.
+
+Edits are surgical (LibCST + ruamel.yaml): comments, formatting and untouched code stay
+byte-for-byte identical. New block classes go into a `# archlens:managed:start/end` region.
+
+### Start from scratch
+
+Click **New model…**, choose a framework (PyTorch, TensorFlow/Keras or JAX/Flax), an input
+(image, sequence, token ids, vector or graph) and a starter (blank, MLP, CNN, transformer
+encoder, GPT-style decoder, LSTM, GCN). Then in the **Build** tab:
+
+- add blocks from the palette (only those that fit the current tensor are listed by default);
+- reorder by dragging, duplicate, delete; mark any block **residual** (`x + f(x)`) or **repeat ×N**;
+- watch shapes and parameter counts update live, with plain-language errors such as
+  *"LSTM needs a sequence (T, D); this point carries an image"*;
+- read the generated code in the **Code** tab, then **Save code…**.
+
+Saving writes `model.py` (with a runnable smoke test), `archlens_model.json` (the design, to reopen
+and keep editing) and `requirements.txt` if the folder has none. Existing files are never
+overwritten unless you allow it. PyTorch designs open straight into Inspect/Edit; the full PyTorch
+block library (ResNet, MBConv, ConvNeXt, SE, MoE, GAT, …) is available there too.
+
+### Report bundles
 
 ```bash
 # on the machine with the GPU and the repo
 archlens analyze path/to/repo --tier 4 --weights runs/ckpt.pt -o report.archlens
-# on your laptop (no repo, no torch)
+# anywhere else (no repo, no torch)
 archlens view report.archlens
 ```
 
-A bundle is one small zip file (the example report is 29 KB). It holds:
+A bundle is a single small zip (the example is 29 KB) with the graph, every tier's results, the
+source files the graph links to, and the device and torch version it was measured with. Bundles
+are byte-for-byte reproducible and contain no absolute paths from the machine that made them.
 
-- the full graph with all tiers;
-- the weights and profiling results, so the Lab tab, Remap Workbench and heatmaps work;
-- the source files the graph points at, so click-to-source works;
-- the device and torch version it was measured with.
-
-Bundles are deterministic: the same analysis gives byte-identical files. Absolute paths from the
-machine that made the bundle are removed. `archlens view` is read-only.
-
-## Architecture diffs on pull requests
+### Architecture diffs on pull requests
 
 ```bash
 archlens ci-diff main..HEAD --out comment.md --svg diff.svg
 ```
 
-It reports added, removed and replaced modules, changed repeat counts, changed hyperparameters
-(with the file:line each new value comes from), new and resolved lint findings, and the change in
-parameters, training memory and FLOPs. By default it runs static analysis only, so no PR code
-executes. See `docs/ci-diff.md` for a ready-to-use GitHub Actions workflow.
+Reports added/removed/replaced modules, changed repeat counts and hyperparameters (with the
+`file:line` of each new value), new and resolved lints, and the change in parameters, training
+memory and FLOPs. By default only static analysis runs, so no PR code executes.
+[`docs/ci-diff.md`](docs/ci-diff.md) has a ready-to-use GitHub Actions workflow.
+
+## Configuration
+
+Settings are merged in this order (later wins): global config → repo `.archlens.toml` → command
+line.
+
+| | Location |
+|---|---|
+| Global config (Linux, macOS) | `~/.config/archlens/config.toml` (respects `$XDG_CONFIG_HOME`) |
+| Global config (Windows) | `%APPDATA%\archlens\config.toml` |
+| Per-repo settings | `<repo>/.archlens.toml` |
+| Per-repo state (cache, edit history) | `<repo>/.archlens/` (has its own `.gitignore`) |
+
+If ArchLens can't infer your model's inputs, or the model takes a dict or batch object, describe
+them in the repo's `.archlens.toml`:
+
+```toml
+[model]
+entry         = "model.py:MyModel"                  # which class to analyze
+input_shapes  = { x = [2, 3, 224, 224] }            # or nested: { "batch.images" = [2, 3, 224, 224] }
+input_dtypes  = { tokens = "int64" }
+init_kwargs   = { num_classes = 10 }                # constructor args static analysis missed
+sweep_sizes   = [225, 256]                          # extra spatial sizes for the skip-alignment check
+default_dtype = "bfloat16"                          # normally detected from torch.set_default_dtype(...)
+```
+
+ArchLens also works these out on its own and reports what it did in the **Issues** tab:
+
+- **Config objects** — for `__init__(self, config)` (Hugging Face style, nanoGPT, dataclasses) it
+  builds the config from the matching YAML/JSON/TOML section or the class defaults. Override single
+  fields with `init_kwargs = { config = { with_encoder = false } }`.
+- **No downloads** — workers run with `HF_HUB_OFFLINE=1`; already-cached weights still load.
+- **Repo-local imports** — script-style folders and packages in subfolders import as they do when
+  you run your scripts.
+- **Mixture-of-Experts** — value-dependent routing can't be traced without data: shapes and FLOPs
+  are exact up to the first MoE layer, parameter counts for the whole model.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Browser says *"The dashboard bundle (`web_dist/`) was not found"* | The package was installed without building the frontend. From the repo: `npm --prefix frontend ci && npm --prefix frontend run build`, then reinstall (`uv tool install --reinstall .`). |
+| `archlens: command not found` | `uv tool update-shell` or `pipx ensurepath`, then open a new terminal. |
+| Banner *"Tier 2 unavailable"* | No torch interpreter is configured or it can't import your repo; the banner names the missing package. Set one with `archlens config --venv …`. Tier 1 results are still shown. |
+| Shapes missing for a model with unusual inputs | Add `input_shapes` / `init_kwargs` to `.archlens.toml` (see [Configuration](#configuration)). |
+| Port 8765 already in use | `archlens inspect <repo> --port 8790`. |
 
 ## Development
 
 ```bash
-cd frontend && npm ci && npm run build && cd ..   # builds src/archlens/web_dist (end users never need Node)
-npm --prefix frontend run gen:types                # regenerate TS types from the Pydantic contracts
-uv run pytest            # full suite (CPU only; about a minute with a torch worker, seconds without)
-uv run pytest tests/tier1  # the torch-free gate
-uv run ruff check src tests
+git clone https://github.com/akshat-1/ArchLens---AI-Made-Easy.git && cd ArchLens---AI-Made-Easy
+uv sync                                             # dev environment (no torch)
+npm --prefix frontend ci && npm --prefix frontend run build   # builds src/archlens/web_dist
+uv run archlens demo
 ```
 
-Tests marked `torch` run against the interpreter in `ARCHLENS_TEST_WORKER_PYTHON`, and are skipped
-when it isn't set:
+| Task | Command |
+|---|---|
+| Run the tests | `uv run pytest` |
+| Torch-free gate | `uv run pytest -m "not torch"` |
+| Tier 2–4 tests | `ARCHLENS_TEST_WORKER_PYTHON=/path/to/torch/python uv run pytest` |
+| Lint | `uv run ruff check src tests` |
+| Frontend dev server | `npm --prefix frontend run dev` |
+| Regenerate TS types from the Pydantic contracts | `npm --prefix frontend run gen:types` |
+| Rebuild the demo report | `WORKER=/path/to/torch/python scripts/make_demo_report.sh` |
+| Regenerate these screenshots | `uv run --with playwright python scripts/screenshots.py --chrome /path/to/chrome` |
 
-```bash
-ARCHLENS_TEST_WORKER_PYTHON=/path/to/torch/python uv run pytest tests/tier2 tests/tier3 tests/tier4
+Tests marked `torch` run against the interpreter in `ARCHLENS_TEST_WORKER_PYTHON` and are skipped
+when it isn't set. Builder tests can also run the generated TensorFlow and JAX code when
+`ARCHLENS_TEST_TF_PYTHON` / `ARCHLENS_TEST_JAX_PYTHON` point at interpreters with those frameworks.
+CI runs lint, the torch-free suite and a CPU-torch suite on Linux, macOS and Windows, plus a wheel
+smoke test.
+
+**Releasing:** bump `src/archlens/version.py`, tag `vX.Y.Z` and push the tag.
+`.github/workflows/release.yml` builds the dashboard and wheel, smoke-tests it and publishes to
+PyPI via trusted publishing.
+
+Design notes live in [`docs/ADR-001.md`](docs/ADR-001.md); the original brief is
+[`archlens_ai_agent_specification.md`](archlens_ai_agent_specification.md).
+
+## Project layout
+
+```text
+src/archlens/
+  analyzers/      tier1_ast/ (static), tier2_meta/, tier3_weights/, tier4_profile/, orchestrator
+  editor/         LibCST/YAML patchers, block library, 5-stage verifier, history/revert
+  exporter/       layout engine and SVG/PDF/PNG/LaTeX writers
+  scratch/        start-from-scratch builder: design format, shape engine, PyTorch/TF/JAX generators
+  jobs/           background job runner, worker launcher, content-addressed cache
+  ir/             frozen IR schema, merge and diff
+  bundle.py  ci_diff.py  server.py  cli.py
+frontend/         React + React Flow dashboard (built into src/archlens/web_dist)
+examples/         mini_dit (clean), buggy_cnn (one of every lint), demo report bundle
+tests/            per-tier, editor, exporter, jobs, bundle, CLI and builder tests
 ```
 
-Maintenance scripts:
+## License
 
-```bash
-WORKER=/path/to/torch/python scripts/make_demo_report.sh            # rebuild examples/mini_dit.archlens
-uv run --with playwright python scripts/screenshots.py --chrome /usr/bin/google-chrome   # README images
-```
-
-Releases: bump `src/archlens/version.py`, tag `vX.Y.Z`, push the tag. `.github/workflows/release.yml`
-builds the dashboard and wheel, smoke-tests it, and publishes to PyPI via trusted publishing.
+Apache License 2.0 (as declared in `pyproject.toml`).
