@@ -18,7 +18,7 @@ def test_init_non_interactive_tier1_writes_valid_config():
     assert path.is_file()
     s = load_settings()
     assert s.environment.mode == "static_only" and s.environment.python_path == ""
-    assert "# ArchLens global configuration" in path.read_text()  # template comments kept
+    assert "# ArchLens global configuration" in path.read_text(encoding="utf-8")  # template comments kept
 
 
 def test_config_precedence_cli_over_repo_over_global(tmp_path):
@@ -36,7 +36,7 @@ def test_write_config_preserves_user_comments():
     p.parent.mkdir(parents=True)
     p.write_text('# my note\n[environment]\nmode = "auto"  # keep me\n')
     write_config(p, {"environment": {"python_path": "/x/python"}})
-    text = p.read_text()
+    text = p.read_text(encoding="utf-8")
     assert "# my note" in text and "# keep me" in text and "/x/python" in text
 
 
@@ -69,7 +69,7 @@ def test_inspect_bad_entry_exits_2(examples):
 def test_schema_dump(tmp_path):
     res = runner.invoke(app, ["schema", "dump", "--out", str(tmp_path)])
     assert res.exit_code == 0
-    sch = json.loads((tmp_path / "arch_ir.schema.json").read_text())
+    sch = json.loads((tmp_path / "arch_ir.schema.json").read_text(encoding="utf-8"))
     assert sch["title"] == "ArchIR"
 
 

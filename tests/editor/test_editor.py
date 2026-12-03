@@ -156,9 +156,9 @@ def _revert_and_check(repo: Path, snap: dict[str, str], h0: str) -> None:
 
 # ----------------------------------------------------------------------------- value patches
 def test_literal_value_patch(repo):
-    before, snap, h0 = (repo / "model.py").read_text(), _snapshot(repo), repo_hash(repo)
+    before, snap, h0 = (repo / "model.py").read_text(encoding="utf-8"), _snapshot(repo), repo_hash(repo)
     _apply(repo, {"op": "UPDATE_PARAM", "node_id": "blocks.0.norm", "param": "eps", "value": 1e-5})
-    after = (repo / "model.py").read_text()
+    after = (repo / "model.py").read_text(encoding="utf-8")
     _assert_preserved(before, after, 1, 1)
     assert "self.norm = nn.LayerNorm(dim, eps=1e-5)   # trailing comment" in after
     n = {x.id: x for x in _ir(repo).nodes}
@@ -167,26 +167,26 @@ def test_literal_value_patch(repo):
 
 
 def test_config_global_patch_keeps_yaml_comments(repo):
-    before, snap, h0 = (repo / "config.yaml").read_text(), _snapshot(repo), repo_hash(repo)
+    before, snap, h0 = (repo / "config.yaml").read_text(encoding="utf-8"), _snapshot(repo), repo_hash(repo)
     _apply(repo, {"op": "UPDATE_PARAM", "node_id": "embed", "param": "out_features", "value": 64,
                   "scope": "config_global"})
-    after = (repo / "config.yaml").read_text()
+    after = (repo / "config.yaml").read_text(encoding="utf-8")
     assert after == before.replace("dim: 32      # width", "dim: 64      # width")
     nodes = {x.id: x for x in _ir(repo).nodes}
     assert nodes["embed"].params_spec["out_features"].value == 64
     assert nodes["blocks.0.attn"].params_spec["embed_dim"].value == 64  # every user of the key
-    assert (repo / "model.py").read_text() == MODEL
+    assert (repo / "model.py").read_text(encoding="utf-8") == MODEL
     _revert_and_check(repo, snap, h0)
 
 
 def test_detach_literal_hardcodes_one_call_site(repo):
-    before = (repo / "model.py").read_text()
+    before = (repo / "model.py").read_text(encoding="utf-8")
     _apply(repo, {"op": "UPDATE_PARAM", "node_id": "head", "param": "out_features", "value": 7,
                   "scope": "detach_literal"})
-    after = (repo / "model.py").read_text()
+    after = (repo / "model.py").read_text(encoding="utf-8")
     _assert_preserved(before, after, 1, 1)
     assert "self.head = nn.Linear(dim, 7)" in after
-    assert (repo / "config.yaml").read_text() == CONFIG
+    assert (repo / "config.yaml").read_text(encoding="utf-8") == CONFIG
 
 
 def test_config_value_needs_explicit_scope(repo):
@@ -200,12 +200,12 @@ def test_config_value_needs_explicit_scope(repo):
 
 # ----------------------------------------------------------------------------- container patches
 def test_sequential_insert_delete_reorder(repo):
-    before, snap, h0 = (repo / "model.py").read_text(), _snapshot(repo), repo_hash(repo)
+    before, snap, h0 = (repo / "model.py").read_text(encoding="utf-8"), _snapshot(repo), repo_hash(repo)
     ir = _ir(repo)
     e = next(e for e in ir.edges if e.source == "blocks.0.mlp.0" and e.target == "blocks.0.mlp.1")
     _apply(repo, {"op": "INSERT_BLOCK_ON_EDGE", "edge_id": e.id, "block_type": "torch.nn.Dropout",
                   "params": {"p": 0.2}})
-    after = (repo / "model.py").read_text()
+    after = (repo / "model.py").read_text(encoding="utf-8")
     _assert_preserved(before, after, 0, 1)
     assert "            nn.Linear(dim, 4 * dim),  # expand\n            nn.Dropout(p=0.2),\n" in after
     kids = sorted((n for n in _ir(repo).nodes if n.parent_group_id == "blocks.0.mlp"), key=lambda n: n.id)
@@ -213,7 +213,7 @@ def test_sequential_insert_delete_reorder(repo):
     _revert_and_check(repo, snap, h0)
 
     _apply(repo, {"op": "DELETE_BLOCK", "node_id": "blocks.0.mlp.1"})
-    after = (repo / "model.py").read_text()
+    after = (repo / "model.py").read_text(encoding="utf-8")
     _assert_preserved(before, after, 1, 0)
     assert "nn.GELU()" not in after and "# project" in after
     _revert_and_check(repo, snap, h0)
@@ -227,12 +227,12 @@ def test_sequential_insert_delete_reorder(repo):
 
 # ----------------------------------------------------------------------------- paired patches
 def test_paired_insert_and_residual(repo):
-    before, snap, h0 = (repo / "model.py").read_text(), _snapshot(repo), repo_hash(repo)
+    before, snap, h0 = (repo / "model.py").read_text(encoding="utf-8"), _snapshot(repo), repo_hash(repo)
     ir = _ir(repo)
     e = next(e for e in ir.edges if e.source == "embed")
     _apply(repo, {"op": "INSERT_BLOCK_ON_EDGE", "edge_id": e.id, "block_type": "torch.nn.LayerNorm",
                   "attr_name": "embed_norm", "params": {"normalized_shape": 32}})
-    after = (repo / "model.py").read_text()
+    after = (repo / "model.py").read_text(encoding="utf-8")
     _assert_preserved(before, after, 1, 2)
     assert "        self.embed_norm = nn.LayerNorm(normalized_shape=32)\n" in after
     nodes = {n.id: n for n in _ir(repo).nodes}
@@ -245,16 +245,16 @@ def test_paired_insert_and_residual(repo):
     _apply(repo, {"op": "INSERT_BLOCK_ON_EDGE", "edge_id": e.id, "block_type": "torch.nn.Linear",
                   "attr_name": "adapter", "params": {"in_features": 32, "out_features": 32},
                   "wrap_residual": True})
-    after = (repo / "model.py").read_text()
+    after = (repo / "model.py").read_text(encoding="utf-8")
     assert "(h + self.adapter(h))" in after
     assert {n.id for n in _ir(repo).nodes} >= {"blocks.0.adapter"}
     _revert_and_check(repo, snap, h0)
 
 
 def test_delete_with_bypass(repo):
-    before, snap, h0 = (repo / "model.py").read_text(), _snapshot(repo), repo_hash(repo)
+    before, snap, h0 = (repo / "model.py").read_text(encoding="utf-8"), _snapshot(repo), repo_hash(repo)
     _apply(repo, {"op": "DELETE_BLOCK", "node_id": "blocks.0.drop"})
-    after = (repo / "model.py").read_text()
+    after = (repo / "model.py").read_text(encoding="utf-8")
     _assert_preserved(before, after, 2, 0)
     assert "self.drop" not in after
     assert "blocks.0.drop" not in {n.id for n in _ir(repo).nodes}
@@ -267,7 +267,7 @@ def test_template_goes_into_managed_region(repo):
     e = next(e for e in ir.edges if e.source == "embed")
     _apply(repo, {"op": "INSERT_BLOCK_ON_EDGE", "edge_id": e.id, "block_type": "archlens.templates.SwiGLUMLP",
                   "params": {"dim": 32}})
-    after = (repo / "model.py").read_text()
+    after = (repo / "model.py").read_text(encoding="utf-8")
     assert "# archlens:managed:start SwiGLUMLP" in after and "class SwiGLUMLP(nn.Module):" in after
     assert "self.swiglu = SwiGLUMLP(dim=32)" in after
     nodes = {n.id: n for n in _ir(repo).nodes}
@@ -286,7 +286,7 @@ def test_import_is_added_when_missing(tmp_path):
     e = next(e for e in ir.edges if e.target == "fc")
     _apply(r, {"op": "INSERT_BLOCK_ON_EDGE", "edge_id": e.id, "block_type": "torch.nn.LayerNorm",
                "params": {"normalized_shape": 4}})
-    text = (r / "m.py").read_text()
+    text = (r / "m.py").read_text(encoding="utf-8")
     assert "self.layer_norm = torch.nn.LayerNorm(normalized_shape=4)" in text
     assert "return self.fc(self.layer_norm(x))" in text
 
@@ -336,7 +336,7 @@ def test_stale_base_hash_rejected(repo):
     (repo / "train.py").write_text(TRAIN + "# edited elsewhere\n", encoding="utf-8")  # external change
     with pytest.raises(StaleBaseError):
         apply_patch(repo, res, p)
-    assert (repo / "model.py").read_text() == MODEL
+    assert (repo / "model.py").read_text(encoding="utf-8") == MODEL
     res2 = verify(repo, p, Settings())
     assert not res2.report.ok and "changed on disk" in res2.report.stages[0].messages[0]
     assert snap["model.py"] == sha256_file(repo / "model.py")
@@ -344,7 +344,7 @@ def test_stale_base_hash_rejected(repo):
 
 def test_revert_refuses_when_file_changed_after_edit(repo):
     _apply(repo, {"op": "UPDATE_PARAM", "node_id": "blocks.0.norm", "param": "eps", "value": 1e-5})
-    (repo / "model.py").write_text((repo / "model.py").read_text() + "\n# later\n", encoding="utf-8")
+    (repo / "model.py").write_text((repo / "model.py").read_text(encoding="utf-8") + "\n# later\n", encoding="utf-8")
     with pytest.raises(EditError, match="modified after the edit"):
         revert_last(repo)
 
@@ -381,12 +381,12 @@ def test_git_dirty_warning(repo):
 
 def test_insert_after_repeated_blocks_goes_in_outer_forward(repo):
     """The wire from the last block into the head is spliced once, in Net.forward, not in every Block."""
-    before, snap, h0 = (repo / "model.py").read_text(), _snapshot(repo), repo_hash(repo)
+    before, snap, h0 = (repo / "model.py").read_text(encoding="utf-8"), _snapshot(repo), repo_hash(repo)
     ir = _ir(repo)
     e = next(e for e in ir.edges if e.target == "head" and e.source.startswith("blocks.0"))
     res = _apply(repo, {"op": "INSERT_BLOCK_ON_EDGE", "edge_id": e.id, "block_type": "torch.nn.LayerNorm",
                         "attr_name": "final_norm", "params": {"normalized_shape": 32}})
-    after = (repo / "model.py").read_text()
+    after = (repo / "model.py").read_text(encoding="utf-8")
     _assert_preserved(before, after, 1, 2)
     assert "        return self.head(self.final_norm(x))\n" in after
     assert "x = x + self.mlp(x)\n" in after  # Block.forward untouched

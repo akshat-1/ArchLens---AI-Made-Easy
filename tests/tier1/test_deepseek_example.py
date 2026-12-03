@@ -77,6 +77,6 @@ def test_eval_mode_lint_needs_mode_dependent_layers(make_repo):
     """
     plain = make_repo({"model.py": src.format(extra=""), "eval.py": script})
     assert "MISSING_EVAL_MODE" not in {d.code for d in analyze_tier1(plain).ir.diagnostics}
-    (plain / "model.py").write_text((plain / "model.py").read_text().replace(
+    (plain / "model.py").write_text((plain / "model.py").read_text(encoding="utf-8").replace(
         "self.fc = nn.Linear(4, 4)", "self.fc = nn.Linear(4, 4)\n        self.drop = nn.Dropout(0.1)"))
     assert "MISSING_EVAL_MODE" in {d.code for d in analyze_tier1(plain).ir.diagnostics}

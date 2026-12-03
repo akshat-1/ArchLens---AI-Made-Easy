@@ -24,7 +24,7 @@ def _repo(tmp_path: Path, src: str) -> Path:
 def _markers(root: Path) -> set[tuple[str, int, str]]:
     out = set()
     for py in sorted(root.glob("*.py")):
-        for i, line in enumerate(py.read_text().splitlines(), 1):
+        for i, line in enumerate(py.read_text(encoding="utf-8").splitlines(), 1):
             if m := BUG_RE.search(line):
                 out |= {(py.name, i, c.strip()) for c in m.group(1).split(",")}
     return out
@@ -163,5 +163,5 @@ def test_builder_spec_gives_input_width(tmp_path):
     spec = ModelSpec.model_validate({"name": "Net", "framework": "tensorflow", "input": {"kind": "vec", "dims": [9]},
                                      "layers": [{"id": "l1", "type": "Dense", "params": {"units": 4}}]})
     save(spec, str(tmp_path))
-    assert json.loads((tmp_path / "archlens_model.json").read_text())["framework"] == "tensorflow"
+    assert json.loads((tmp_path / "archlens_model.json").read_text(encoding="utf-8"))["framework"] == "tensorflow"
     assert analyze_tier1(tmp_path).ir.model_meta.total_params == 9 * 4 + 4

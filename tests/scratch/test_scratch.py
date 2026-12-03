@@ -54,7 +54,7 @@ def test_save_load_roundtrip_and_no_clobber(tmp_path):
     (tmp_path / "other" / "model.py").write_text("x = 1\n")
     with pytest.raises(SaveError):
         save(spec, str(tmp_path / "other"))
-    assert (tmp_path / "other" / "model.py").read_text() == "x = 1\n"
+    assert (tmp_path / "other" / "model.py").read_text(encoding="utf-8") == "x = 1\n"
 
 
 def _python(var: str) -> str | None:
@@ -92,7 +92,7 @@ def test_saved_code_reads_as_a_connected_graph(fw, name, tmp_path, monkeypatch):
                        capture_output=True, text=True, timeout=120)
     ir = json.loads(r.stdout)
     top = {re.split(r"[.@#]", x)[0] for e in ir["edges"] for x in (e["source"], e["target"])}
-    src = (tmp_path / "m" / "model.py").read_text()
+    src = (tmp_path / "m" / "model.py").read_text(encoding="utf-8")
     # flax: stateless layers (nn.relu, nn.max_pool) are plain calls with no name; repeats are <attr>_<i>
     named = [a for a in attr_names(spec).values() if fw != "jax" or re.search(rf'"{a}(_\{{i\}})?"', src)]
     assert [a for a in named if a not in top and not any(t.startswith(a + "_") for t in top)] == []

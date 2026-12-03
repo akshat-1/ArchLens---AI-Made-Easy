@@ -17,7 +17,7 @@ def _models(mod):
 
 
 def test_generated_types_are_in_sync():
-    ts = GENERATED.read_text()
+    ts = GENERATED.read_text(encoding="utf-8")
     missing = []
     for mod in (schema, patch_schema):
         for model in _models(mod):

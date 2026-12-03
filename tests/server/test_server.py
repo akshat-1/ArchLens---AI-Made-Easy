@@ -30,7 +30,7 @@ def test_meta_and_projects(client):
 def test_ir_and_reanalyze(client, repo):
     ir = client.get("/api/projects/mini-dit/ir").json()
     assert ir["model_meta"]["class_name"] == "MiniDiT"
-    (repo / "model.py").write_text((repo / "model.py").read_text().replace("depth: int = 4", "depth: int = 4  # edited"))
+    (repo / "model.py").write_text((repo / "model.py").read_text(encoding="utf-8").replace("depth: int = 4", "depth: int = 4  # edited"))
     ir2 = client.post("/api/projects/mini-dit/reanalyze").json()
     assert ir2["repo_hash"] != ir["repo_hash"]
     assert client.get("/api/projects/nope/ir").status_code == 404
@@ -97,10 +97,10 @@ def test_edit_verify_apply_history_revert(client, repo):
 
     r = client.post("/api/projects/mini-dit/edit/apply", json=patch)
     assert r.status_code == 200 and r.json()["applied"]
-    assert "eps=1e-5" in (repo / "model.py").read_text()
+    assert "eps=1e-5" in (repo / "model.py").read_text(encoding="utf-8")
     hist = client.get("/api/projects/mini-dit/edit/history").json()
     assert len(hist) == 1 and hist[0]["files"] == ["model.py"]
-    assert (repo / ".archlens" / ".gitignore").read_text().strip().endswith("*")
+    assert (repo / ".archlens" / ".gitignore").read_text(encoding="utf-8").strip().endswith("*")
 
     # Re-applying the same (now stale) patch is rejected.
     r2 = client.post("/api/projects/mini-dit/edit/apply", json=patch)

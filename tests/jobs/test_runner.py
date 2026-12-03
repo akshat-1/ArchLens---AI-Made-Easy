@@ -101,7 +101,7 @@ def test_cancel_kills_worker_and_its_children(tmp_path, monkeypatch):
     while not pidfile.exists() or job.pct < 5:
         assert time.time() < deadline, "worker never started"
         time.sleep(0.05)
-    child = int(pidfile.read_text())
+    child = int(pidfile.read_text(encoding="utf-8"))
     assert _alive(pids["worker"]) and _alive(child)
     t0 = time.time()
     mgr.cancel(job.id)

@@ -15,7 +15,7 @@ BUG_RE = re.compile(r"#\s*BUG:\s*([A-Z0-9_,\s]+)$")
 def _markers() -> list[tuple[str, int, str]]:
     out = []
     for py in sorted((EXAMPLES / "buggy_cnn").glob("*.py")):
-        for i, line in enumerate(py.read_text().splitlines(), 1):
+        for i, line in enumerate(py.read_text(encoding="utf-8").splitlines(), 1):
             m = BUG_RE.search(line)
             if m:
                 for code in m.group(1).split(","):
@@ -137,5 +137,5 @@ def test_repo_hash_is_stable_and_content_sensitive(tmp_path, examples):
     assert a == repo_hash(examples / "mini_dit")
     shutil.copytree(examples / "mini_dit", tmp_path / "m")
     assert repo_hash(tmp_path / "m") == a
-    (tmp_path / "m" / "model.py").write_text((tmp_path / "m" / "model.py").read_text() + "\n# touched\n")
+    (tmp_path / "m" / "model.py").write_text((tmp_path / "m" / "model.py").read_text(encoding="utf-8") + "\n# touched\n")
     assert repo_hash(tmp_path / "m") != a

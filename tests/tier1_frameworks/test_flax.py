@@ -29,7 +29,7 @@ def example():
 def test_example_bugs_are_reported_and_nothing_else(example):
     expected = set()
     for py in sorted(EXAMPLE.glob("*.py")):
-        for i, line in enumerate(py.read_text().splitlines(), 1):
+        for i, line in enumerate(py.read_text(encoding="utf-8").splitlines(), 1):
             if m := BUG_RE.search(line):
                 expected |= {(py.name, i, c.strip()) for c in m.group(1).split(",")}
     assert {c for _, _, c in expected} == {"UNUSED_LAYER", "NORM_WEIGHT_DECAY"}

@@ -31,9 +31,9 @@ def repo(tmp_path, examples):
     _git(r, "init", "-q")
     _git(r, "add", "-A")
     _git(r, "commit", "-qm", "base")
-    cfg = (r / "config.yaml").read_text()
+    cfg = (r / "config.yaml").read_text(encoding="utf-8")
     (r / "config.yaml").write_text(cfg.replace("depth: 4", "depth: 6").replace("num_heads: 4", "num_heads: 8"))
-    m = (r / "model.py").read_text()
+    m = (r / "model.py").read_text(encoding="utf-8")
     m = m.replace("        self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)\n",
                   "        self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)\n"
                   "        self.out_drop = nn.Dropout(0.1)\n", 1)
@@ -96,13 +96,13 @@ def test_content_json_and_thumbnail(repo):
 def test_no_change_and_worktree(repo):
     r = run_ci_diff(repo, "HEAD..HEAD")
     assert r.diff.empty and "No architecture, hyperparameter or lint changes" in to_markdown(r)
-    (repo / "model.py").write_text((repo / "model.py").read_text().replace("        print(x.mean())\n", ""))
+    (repo / "model.py").write_text((repo / "model.py").read_text(encoding="utf-8").replace("        print(x.mean())\n", ""))
     w = run_ci_diff(repo, "HEAD")  # single ref: compare with the working tree
     assert w.head_sha == "worktree" and [x.code for x in w.diff.lints_resolved] == ["FORWARD_PRINT"]
 
 
 def test_broken_head_is_flagged(repo):
-    (repo / "model.py").write_text((repo / "model.py").read_text().replace("def forward(self, x, t, y):", "def forward(self, x, t, y)"))
+    (repo / "model.py").write_text((repo / "model.py").read_text(encoding="utf-8").replace("def forward(self, x, t, y):", "def forward(self, x, t, y)"))
     md = to_markdown(run_ci_diff(repo, "HEAD"))
     assert "could not be analyzed" in md and "SYNTAX_ERROR" in md
 
@@ -111,7 +111,7 @@ def test_cli_formats_and_fail_on(repo, tmp_path):
     run = CliRunner().invoke(app, ["ci-diff", "HEAD~1..HEAD", "--repo", str(repo), "--out", str(tmp_path / "c.md"),
                                    "--svg", str(tmp_path / "d.svg"), "--fail-on", "new-lints"])
     assert run.exit_code == 1, run.output
-    assert (tmp_path / "c.md").read_text().startswith(MARKER) and (tmp_path / "d.svg").exists()
+    assert (tmp_path / "c.md").read_text(encoding="utf-8").startswith(MARKER) and (tmp_path / "d.svg").exists()
     ok = CliRunner().invoke(app, ["ci-diff", "HEAD~1..HEAD", "--repo", str(repo), "--format", "json",
                                   "--fail-on", "new-errors"])
     assert ok.exit_code == 0 and json.loads(ok.stdout)["added"] == ["out_drop"]
