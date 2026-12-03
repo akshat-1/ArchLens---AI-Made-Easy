@@ -219,6 +219,8 @@ def annotate(root: Inst) -> dict[str, int | None]:
                 n = None if n is None or cn is None else n + cn * mult
             for cnt in inst.param_counts.values():
                 n = None if n is None or cnt is None else n + cnt
+            if inst.unresolved:
+                n = None
         out[inst.id] = n
         return n
 
@@ -247,6 +249,8 @@ def lower_bound(root: Inst) -> tuple[int, list[str]]:
             if cnt is None:
                 missing.append(inst.child_id(attr))
             total += cnt or 0
+        if inst.unresolved:
+            missing.append(inst.id)
         return total
 
     return visit(root), missing

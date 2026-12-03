@@ -326,6 +326,16 @@ class Evaluator:
                 self._const_stack.discard(name)
         if name == "__file__":
             return V(PathV(self.mod.rel), "literal")
+        q = self.index.qualname(self.mod, ast.Name(id=name))  # from .vgg import cfgs
+        if q and "." in q and len(self._const_stack) < 8:
+            dotted, _, attr = q.rpartition(".")
+            other = self.index.modules.get(dotted)
+            if other is not None and other is not self.mod and attr in other.constants:
+                self._const_stack.add(name)
+                try:
+                    return Evaluator(self.index, other, {}, self.configs).eval(other.constants[attr])
+                finally:
+                    self._const_stack.discard(name)
         return self._class_ref(ast.Name(id=name), name)
 
     def _class_ref(self, node: ast.expr, text: str) -> V:
@@ -532,6 +542,8 @@ class Evaluator:
     def _call(self, node: ast.Call) -> V:
         q = self.index.qualname(self.mod, node.func)
         args = node.args
+        if q == "typing.cast" and len(args) == 2:
+            return self.eval(args[1])
         if q == "functools.partial" and args:  # partial(nn.LayerNorm, eps=1e-6)
             f = self.eval(args[0])
             if isinstance(f.value, ClassRef) and len(args) == 1:

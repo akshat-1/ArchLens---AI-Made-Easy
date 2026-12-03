@@ -406,7 +406,7 @@ def analyze_tier1(root: Path, entry: str | None = None, input_shapes: dict[str, 
         shown = ", ".join(missing[:5]) + (" ..." if len(missing) > 5 else "")
         sink.add(
             "STATIC_PARAMS_PARTIAL", "info", "structure",
-            f"Static parameter estimate is at least {lb:,}; {len(missing)} tensor(s) need Tier 2 "
+            f"Static parameter estimate is at least {lb:,}; {len(missing)} part(s) need Tier 2 "
             f"shape tracing: {shown}.",
             None, None, None,
         )

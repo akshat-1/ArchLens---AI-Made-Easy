@@ -138,3 +138,64 @@ def test_lints_skip_files_the_model_does_not_use(make_repo):
         """,
     })
     assert analyze_tier1(root, "model.py:Net").ir.diagnostics == []
+
+
+def test_factory_functions_imported_configs_and_helper_methods(make_repo):
+    root = make_repo({
+        "cfgs.py": """
+            CFG = {"tiny": [8, "M", 16]}
+        """,
+        "model.py": """
+            from typing import cast
+
+            import torch
+            import torch.nn as nn
+
+            from cfgs import CFG
+
+
+            def make_layers(cfg, batch_norm=False):
+                layers: list[nn.Module] = []
+                in_channels = 3
+                for v in cfg:
+                    if v == "M":
+                        layers += [nn.MaxPool2d(2)]
+                    else:
+                        v = cast(int, v)
+                        conv = nn.Conv2d(in_channels, v, 3, padding=1)
+                        layers += [conv, nn.BatchNorm2d(v)] if batch_norm else [conv]
+                        in_channels = v
+                return nn.Sequential(*layers)
+
+
+            class Net(nn.Module):
+                def __init__(self, features=None):
+                    super().__init__()
+                    self.features = features if features is not None else make_layers(CFG["tiny"], batch_norm=True)
+                    self.define_table(3)
+
+                def define_table(self, heads):
+                    self.table = nn.Parameter(torch.zeros(13 * 13, heads))
+        """,
+    })
+    ir = analyze_tier1(root, "model.py:Net").ir
+    n = {x.id: x.static_param_count for x in ir.nodes}
+    assert n["features"] == (3 * 8 * 9 + 8) + 16 + (8 * 16 * 9 + 16) + 32
+    assert ir.model_meta.total_params == n["features"] + 169 * 3
+
+
+def test_a_sequence_that_cannot_be_followed_is_unknown_not_zero(make_repo):
+    root = make_repo({"model.py": """
+        import torch.nn as nn
+        from somewhere import build_blocks
+
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.Sequential(*build_blocks())
+                self.head = nn.Linear(4, 2)
+    """})
+    ir = analyze_tier1(root).ir
+    assert ir.model_meta.total_params is None  # not 10: the blocks are real, just not visible statically
+    partial = next(d for d in ir.diagnostics if d.code == "STATIC_PARAMS_PARTIAL")
+    assert "at least 10" in partial.message and "blocks" in partial.message

@@ -30,6 +30,9 @@ MAX_DEPTH = 24
 MAX_UNROLL = 64
 
 
+_UNRESOLVED = "\x00unresolved"  # ChildSpec name marking a sequence element static analysis can't follow
+
+
 @dataclass(frozen=True, eq=False)
 class ModuleExpr(_Opaque):
     """A module constructed into a local variable (``downsample = nn.Sequential(...)``), kept unbuilt so it
@@ -50,6 +53,7 @@ class ChildSpec:
     repeat: int = 1
     name: str | None = None  # explicit name (ModuleDict / OrderedDict)
     self_env: dict[str, V] | None = None  # the owner's attributes when the spec was queued (self.inplanes)
+    list_vars: dict[str, list[ChildSpec]] | None = None  # lists it refers to, as they were then (*stage)
 
 
 @dataclass
@@ -79,6 +83,7 @@ class Inst:
     in_width: int | None = None  # last-dim size of the first input seen (Keras/Flax layers infer it)
     lazy_unused: bool = False  # Keras / Flax layer never called: its weights are never created
     framework: str = "torch"
+    unresolved: bool = False  # built from a sequence static analysis could not follow: its count is unknown
 
     def child_id(self, name: str) -> str:
         return f"{self.id}.{name}" if self.id else name
@@ -245,8 +250,8 @@ class TreeBuilder:
         for parent_call in ex.super_calls:
             base = next((self.index.classes[b] for b in owner.base_refs if b in self.index.classes), None)
             if base is not None and base.is_module and depth < MAX_DEPTH:
-                pargs = [ex.ev.eval(x) for x in parent_call.args]
-                pkw = {kw.arg: ex.ev.eval(kw.value) for kw in parent_call.keywords if kw.arg}
+                pargs = [_arg_value(ex.ev, self, x, ex.mod) for x in parent_call.args]
+                pkw = {kw.arg: _arg_value(ex.ev, self, kw.value, ex.mod) for kw in parent_call.keywords if kw.arg}
                 penv, powner, pfn = self.bind_init(base, pargs, pkw)
                 if pfn is not None and powner is not None:
                     sub = _InitExec(self, inst, powner.module, penv)
@@ -263,7 +268,7 @@ class TreeBuilder:
     # ------------------------------------------------------------- children
     def make_child(
         self, parent: Inst, name: str, expr: ast.expr, env: dict[str, V], mod: PyModule, repeat: int = 1,
-        self_env: dict[str, V] | None = None,
+        self_env: dict[str, V] | None = None, list_vars: dict[str, list[ChildSpec]] | None = None,
     ) -> Inst | None:
         ev = Evaluator(self.index, mod, env, self.configs, parent.self_env if self_env is None else self_env)
         while isinstance(expr, ast.IfExp):
@@ -294,7 +299,7 @@ class TreeBuilder:
                     editability="editable", source_init=loc, container=q.rsplit(".", 1)[-1],
                 )
                 cont.self_env = dict(ev.self_env or {})  # nn.Sequential(conv1x1(self.inplanes, ...))
-                self._fill_container(cont, expr, env, mod)
+                self._fill_container(cont, expr, env, mod, list_vars)
                 return cont
             if info is not None:
                 leaf = Inst(
@@ -320,10 +325,10 @@ class TreeBuilder:
                 for a in expr.args:
                     if isinstance(a, ast.Starred):
                         continue
-                    cargs.append(ev.eval(a))
+                    cargs.append(_arg_value(ev, self, a, mod))
                 for kw in expr.keywords:
                     if kw.arg:
-                        ckw[kw.arg] = ev.eval(kw.value)
+                        ckw[kw.arg] = _arg_value(ev, self, kw.value, mod)
                     else:
                         ckw.update(dict(mapping_items(ev.eval(kw.value))))
                 self._build_custom(child, ci, cargs, ckw)
@@ -344,6 +349,17 @@ class TreeBuilder:
             fn = self.index.function_for(q)
             if fn is not None:
                 fmod, fdef = fn
+                rets = [i for i, st in enumerate(fdef.body) if isinstance(st, ast.Return)]
+                if (len(rets) == 1 and rets[0] > 0 and isinstance(fdef.body[rets[0]].value, ast.Call)
+                        and len(self._stack) <= MAX_DEPTH):
+                    # def make_layers(cfg): layers = []; for v in cfg: layers += [...]; return nn.Sequential(*layers)
+                    fenv = _bind_function(ev, fdef, expr, Evaluator(self.index, fmod, {}, self.configs))
+                    scratch = Inst(id=parent.id, attr="", label="", op_type="", kind="module", class_ref=None,
+                                   parent=None)
+                    sub = _InitExec(self, scratch, fmod, fenv)
+                    sub.run(fdef.body[:rets[0]])
+                    return self.make_child(parent, name, fdef.body[rets[0]].value, sub.env, fmod, repeat,
+                                           None, sub.list_vars)  # type: ignore[arg-type]
                 ret = next((s.value for s in ast.walk(fdef) if isinstance(s, ast.Return) and s.value), None)
                 if ret is not None and isinstance(ret, ast.Call):
                     fenv = _bind_function(ev, fdef, expr, Evaluator(self.index, fmod, {}, self.configs))
@@ -381,20 +397,30 @@ class TreeBuilder:
                 leaf.children["norm"] = nchild
         leaf.editability = "params_only"
 
-    def _fill_container(self, cont: Inst, call: ast.Call, env: dict[str, V], mod: PyModule) -> None:
+    def _fill_container(self, cont: Inst, call: ast.Call, env: dict[str, V], mod: PyModule,
+                        list_vars: dict[str, list[ChildSpec]] | None = None) -> None:
         specs: list[ChildSpec] = []
         for a in call.args:
-            specs.extend(self.expand_module_seq(a, env, mod, cont))
+            specs.extend(self.expand_module_seq(a, env, mod, cont, list_vars))
         for kw in call.keywords:
             if kw.arg == "modules":
-                specs.extend(self.expand_module_seq(kw.value, env, mod, cont))
+                specs.extend(self.expand_module_seq(kw.value, env, mod, cont, list_vars))
+        if any(sp.name == _UNRESOLVED for sp in specs):
+            cont.unresolved = True
+            specs = [sp for sp in specs if sp.name != _UNRESOLVED]
         self.add_specs(cont, specs, mod)
 
     def add_specs(self, cont: Inst, specs: list[ChildSpec], mod: PyModule) -> None:
         idx = len(cont.children)
         for spec in specs:
             name = spec.name if spec.name is not None else str(idx)
-            child = self.make_child(cont, name, spec.expr, spec.env, mod, spec.repeat, spec.self_env)
+            if spec.name == _UNRESOLVED:
+                cont.unresolved = True
+                continue
+            child = self.make_child(cont, name, spec.expr, spec.env, mod, spec.repeat, spec.self_env, spec.list_vars)
+            if child is None and isinstance(spec.expr, ast.Call) and self.index.qualname(mod, spec.expr.func) \
+                    not in INPUT_REFS:
+                cont.unresolved = True  # an element we could not build (*build_blocks()): count unknown, not 0
             if child is not None:
                 if spec.repeat > 1:
                     child.collapsed = True
@@ -408,6 +434,10 @@ class TreeBuilder:
         ev = Evaluator(self.index, mod, env, self.configs, owner.self_env)
         if isinstance(expr, ast.Starred):
             return self.expand_module_seq(expr.value, env, mod, owner, list_vars)
+        if isinstance(expr, ast.IfExp):  # [conv, bn] if batch_norm else [conv]
+            t = ev.eval(expr.test)
+            branch = (expr.body if t.value else expr.orelse) if t.known else expr.body
+            return self.expand_module_seq(branch, env, mod, owner, list_vars)
         if isinstance(expr, ast.List | ast.Tuple):
             out: list[ChildSpec] = []
             for e in expr.elts:
@@ -479,7 +509,15 @@ class TreeBuilder:
             lv = list_vars if list_vars is not None else getattr(self, "_list_vars", {})
             if expr.id in lv:
                 return list(lv[expr.id])
-        return []
+            v = ev.eval(expr)
+            if isinstance(v.value, ModuleExpr):  # a single module held in a variable
+                m = v.value
+                return [ChildSpec(m.expr, m.env, 1, self_env=m.self_env)]
+            if v.known and isinstance(v.value, list | tuple) and not v.value:
+                return []  # a genuinely empty list
+        if isinstance(expr, ast.Constant) and expr.value is None:
+            return []
+        return [ChildSpec(expr, dict(env), 1, _UNRESOLVED)]  # can't follow: the count must not read as 0
 
 
 class _InitExec:
@@ -540,9 +578,9 @@ class _InitExec:
             names = _target_names(s.target)
             if count is None:
                 count, values = 1, [UNKNOWN]
-            uses_loop_var = any(
+            uses_loop_var = any(  # also inside if/else: for v in cfg: if v == "M": ... else: ...
                 isinstance(n, ast.Name) and n.id in names for st in s.body for n in ast.walk(st)
-                if isinstance(st, ast.Expr | ast.Assign)
+                if isinstance(st, ast.Expr | ast.Assign | ast.AugAssign | ast.If)
                 and _mentions_module_call(st)
             )
             if uses_loop_var and count <= MAX_UNROLL:
@@ -567,6 +605,21 @@ class _InitExec:
             if isinstance(f.value, ast.Call) and isinstance(f.value.func, ast.Name) and f.value.func.id == "super":
                 self.super_calls.append(call)
             return
+        if (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "self"
+                and self.inst.cls is not None and getattr(self.tb, "_inline_depth", 0) < 4):
+            found = self.tb.index.mro_method(self.inst.cls, f.attr)  # self.define_relative_position_bias_table()
+            if found is not None and f.attr not in ("forward", "call", "__call__", "reset_parameters", "_init_weights"):
+                owner, fdef = found
+                env = _bind_function(self.ev, fdef, ast.Call(func=f, args=[ast.Name(id="self"), *call.args],
+                                                            keywords=call.keywords),
+                                     Evaluator(self.tb.index, owner.module, {}, self.tb.configs))
+                env.pop("self", None)
+                self.tb._inline_depth = getattr(self.tb, "_inline_depth", 0) + 1  # type: ignore[attr-defined]
+                try:
+                    _InitExec(self.tb, self.inst, owner.module, env).run(fdef.body)
+                finally:
+                    self.tb._inline_depth -= 1  # type: ignore[attr-defined]
+                return
         if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
             lv = f.value.id
             if lv in self.list_vars and f.attr == "append" and call.args:
@@ -599,7 +652,8 @@ class _InitExec:
                 )
 
     def _seq_item(self, e: ast.expr) -> list[ChildSpec]:
-        return [ChildSpec(e, dict(self.env), 1, self_env=dict(self.inst.self_env))]
+        return [ChildSpec(e, dict(self.env), 1, self_env=dict(self.inst.self_env),
+                          list_vars={k: list(v) for k, v in self.list_vars.items()})]
 
     def _seq(self, e: ast.expr) -> list[ChildSpec]:
         specs = self.tb.expand_module_seq(e, dict(self.env), self.mod, self.inst, self.list_vars)
@@ -789,7 +843,25 @@ def _spec_is_module(tb: TreeBuilder, sp: ChildSpec, mod: PyModule) -> bool:
     if layer_info(q) is not None:
         return True
     ci = tb.index.class_for(q)
-    return ci is not None and ci.is_module
+    if ci is not None:
+        return ci.is_module
+    fn = tb.index.function_for(q)  # make_layers(cfg) -> nn.Sequential(*layers)
+    if fn is not None:
+        return any(isinstance(r.value, ast.Call) and _spec_is_module(tb, ChildSpec(r.value, {}), fn[0])
+                   for r in ast.walk(fn[1]) if isinstance(r, ast.Return) and r.value is not None
+                   and r.value is not sp.expr)
+    if sp.env:  # block(...), norm_layer(...): a class held in a variable
+        fv = Evaluator(tb.index, mod, sp.env, tb.configs).eval(sp.expr.func)
+        return isinstance(fv.value, ClassRef) and (layer_info(fv.value.q) is not None or (
+            (c := tb.index.class_for(fv.value.q)) is not None and c.is_module))
+    return False
+
+
+def _arg_value(ex_ev: Evaluator, tb: TreeBuilder, a: ast.expr, mod: PyModule) -> V:
+    """A constructor argument: modules (``VGG(make_layers(cfg))``) stay buildable where they get assigned."""
+    if isinstance(a, ast.Call) and _spec_is_module(tb, ChildSpec(a, ex_ev.env), mod):
+        return V(ModuleExpr(a, dict(ex_ev.env), dict(ex_ev.self_env or {}), mod), "expression", None, ast.unparse(a))
+    return ex_ev.eval(a)
 
 
 def _is_dict_of_modules(v: ast.expr) -> bool:
