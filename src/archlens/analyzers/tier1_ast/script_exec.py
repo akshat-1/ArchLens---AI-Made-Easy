@@ -98,6 +98,7 @@ class ScriptFacts:
     transforms: list[tuple[str, dict[str, V], int]] = field(default_factory=list)
     backward_calls: int = 0
     opt_steps: int = 0
+    source: str = ""
 
 
 _OPT_ARG_ORDER = {
@@ -121,6 +122,38 @@ _SCHED_ARG_ORDER = {
     "get_linear_schedule_with_warmup": ("optimizer", "num_warmup_steps", "num_training_steps"),
     "get_constant_schedule_with_warmup": ("optimizer", "num_warmup_steps"),
     "get_cosine_with_hard_restarts_schedule_with_warmup": ("optimizer", "num_warmup_steps", "num_training_steps", "num_cycles"),
+    # keras.optimizers.schedules.*
+    "ExponentialDecay": ("initial_learning_rate", "decay_steps", "decay_rate", "staircase"),
+    "CosineDecay": ("initial_learning_rate", "decay_steps", "alpha", "name", "warmup_target", "warmup_steps"),
+    "CosineDecayRestarts": ("initial_learning_rate", "first_decay_steps", "t_mul", "m_mul", "alpha"),
+    "PiecewiseConstantDecay": ("boundaries", "values"),
+    "PolynomialDecay": ("initial_learning_rate", "decay_steps", "end_learning_rate", "power", "cycle"),
+    "InverseTimeDecay": ("initial_learning_rate", "decay_steps", "decay_rate", "staircase"),
+    # optax schedules
+    "constant_schedule": ("value",),
+    "linear_schedule": ("init_value", "end_value", "transition_steps", "transition_begin"),
+    "cosine_decay_schedule": ("init_value", "decay_steps", "alpha", "exponent"),
+    "warmup_cosine_decay_schedule": ("init_value", "peak_value", "warmup_steps", "decay_steps", "end_value", "exponent"),
+    "exponential_decay": ("init_value", "transition_steps", "decay_rate", "transition_begin", "staircase", "end_value"),
+    "warmup_exponential_decay_schedule": ("init_value", "peak_value", "warmup_steps", "transition_steps", "decay_rate",
+                                          "transition_begin", "staircase", "end_value"),
+    "polynomial_schedule": ("init_value", "end_value", "power", "transition_steps", "transition_begin"),
+    "piecewise_constant_schedule": ("init_value", "boundaries_and_scales"),
+    "cosine_onecycle_schedule": ("transition_steps", "peak_value", "pct_start", "div_factor", "final_div_factor"),
+    "join_schedules": ("schedules", "boundaries"),
+}
+KERAS_SCHEDULES = {k for k in _SCHED_ARG_ORDER if k[:1].isupper() and k.endswith(("Decay", "Restarts"))}
+OPTAX_SCHEDULES = {k for k in _SCHED_ARG_ORDER if k.endswith("_schedule") or k in ("exponential_decay", "join_schedules")}
+OPTAX_OPTIMIZERS = {
+    "adam": "Adam", "adamw": "AdamW", "sgd": "SGD", "lion": "Lion", "adafactor": "Adafactor", "rmsprop": "RMSprop",
+    "lamb": "LAMB", "adagrad": "Adagrad", "adabelief": "AdaBelief", "nadam": "NAdam", "nadamw": "NAdamW",
+    "radam": "RAdam", "lars": "LARS", "adamax": "Adamax", "novograd": "NovoGrad", "sm3": "SM3", "yogi": "Yogi",
+    "noisy_sgd": "SGD", "adan": "Adan", "muon": "Muon",
+}
+KERAS_LOSS_STRINGS = {
+    "sparse_categorical_crossentropy", "categorical_crossentropy", "binary_crossentropy", "mse",
+    "mean_squared_error", "mae", "mean_absolute_error", "huber", "kl_divergence", "kld", "hinge",
+    "cosine_similarity", "log_cosh", "poisson",
 }
 
 
@@ -145,7 +178,7 @@ class ScriptExecutor:
         self.mod = mod
         self.env: dict[str, V] = {}
         self.ev = Evaluator(index, mod, self.env, configs)
-        self.facts = ScriptFacts(mod.rel)
+        self.facts = ScriptFacts(mod.rel, source=mod.source)
         self.assigned: dict[str, ast.expr] = {}
         self.func_stack: list[str] = []
         self.no_grad_funcs: list[bool] = []
@@ -218,6 +251,10 @@ class ScriptExecutor:
             self.block(s.finalbody)
             return
         if isinstance(s, ast.Assign):
+            for t in s.targets:  # layer.trainable = False (Keras freezing)
+                if (isinstance(t, ast.Attribute) and t.attr == "trainable" and isinstance(s.value, ast.Constant)
+                        and s.value.value is False):
+                    self.facts.freezes.append((self._strip_model(t.value), s.lineno))
             self.visit_calls(s.value, targets=s.targets)
             val = self.ev.eval(s.value)
             for t in s.targets:
@@ -355,6 +392,106 @@ class ScriptExecutor:
                 out.update(dict(mapping_items(self.ev.eval(kw.value))))
         return out
 
+    # ------------------------------------------------------ Keras / optax / JAX
+    def _framework_call(self, call: ast.Call, q: str, tail: str, var: str | None) -> bool:
+        facts, line = self.facts, call.lineno
+        if (q.startswith("keras.optimizers.") and tail[:1].isupper() and "schedules" not in q
+                and tail not in ("Optimizer", "LossScaleOptimizer")):
+            order = {"SGD": ("learning_rate", "momentum", "nesterov"),
+                     "AdamW": ("learning_rate", "weight_decay", "beta_1", "beta_2", "epsilon")}.get(
+                tail, ("learning_rate", "beta_1", "beta_2", "epsilon"))
+            args = self._kwargs(call, order)
+            lr = args.get("learning_rate")
+            if lr is not None:
+                args["lr"] = lr
+            self._link_schedule(call, var)
+            facts.optimizers.append(RawOptimizer(tail, q, var, line, args, []))
+            self._clip_kwargs(args, line)
+            return True
+        if q.startswith("keras.optimizers.schedules.") or (q.startswith("keras.") and tail in KERAS_SCHEDULES):
+            args = self._kwargs(call, _SCHED_ARG_ORDER.get(tail, ()))
+            facts.schedulers.append(RawScheduler(tail, q, var, None, line, args))
+            return True
+        if q.startswith("keras.losses.") and tail[:1].isupper():
+            facts.losses.append(RawLoss(tail, q, var, line, self._kwargs(call, ())))
+            return True
+        if q.startswith("keras.mixed_precision.") and tail in ("set_global_policy", "Policy"):
+            pol = self.ev.eval(call.args[0]) if call.args else V()
+            if pol.known and isinstance(pol.value, str) and "mixed" in pol.value:
+                facts.amp = {"enabled": True, "dtype": pol.value.replace("mixed_", ""), "device_type": None, "line": line}
+            return True
+        if q.startswith("optax."):
+            if "cross_entropy" in tail or tail in ("l2_loss", "huber_loss", "squared_error", "cosine_distance",
+                                                    "hinge_loss", "log_cosh", "ctc_loss", "kl_divergence"):
+                facts.losses.append(RawLoss(f"optax.{tail}", q, var, line, {}))
+                return True
+            if tail in OPTAX_SCHEDULES:
+                args = self._kwargs(call, _SCHED_ARG_ORDER.get(tail, ()))
+                nested: list[str] = []
+                sch = call.args[0] if tail == "join_schedules" and call.args else next(
+                    (k.value for k in call.keywords if k.arg == "schedules"), None)
+                if isinstance(sch, ast.List | ast.Tuple):
+                    nested = [x.id for x in sch.elts if isinstance(x, ast.Name)]
+                    args.pop("schedules", None)
+                facts.schedulers.append(RawScheduler(tail, q, var, None, line, args, nested))
+                return True
+            if tail in OPTAX_OPTIMIZERS:
+                args = self._kwargs(call, ("learning_rate", "b1", "b2", "eps") if tail != "sgd" else
+                                    ("learning_rate", "momentum", "nesterov"))
+                if "learning_rate" in args:
+                    args["lr"] = args["learning_rate"]
+                self._link_schedule(call, var)
+                facts.optimizers.append(RawOptimizer(OPTAX_OPTIMIZERS[tail], q, var, line, args, []))
+                return True
+            if tail in ("clip_by_global_norm", "clip"):
+                val = self.ev.eval(call.args[0]) if call.args else next(
+                    (self.ev.eval(k.value) for k in call.keywords if k.arg in ("max_norm", "max_delta")), V())
+                facts.clips.append(("norm" if "norm" in tail else "value", val, line))
+                return True
+            if tail == "apply_updates":
+                facts.opt_steps += 1
+                return True
+            return tail in ("chain", "inject_hyperparams", "masked", "multi_transform")
+        if q in ("jax.grad", "jax.value_and_grad", "flax.nnx.grad", "flax.nnx.value_and_grad"):
+            facts.backward_calls += 1
+            return True
+        if q.startswith("tensorflow.") and tail == "GradientTape":
+            facts.backward_calls += 1
+            return True
+        return False
+
+    def _link_schedule(self, call: ast.Call, opt_var: str | None) -> None:
+        """``Adam(learning_rate=sched)``: the schedule drives this optimizer."""
+        lr = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "learning_rate"), None)
+        if isinstance(lr, ast.Name) and opt_var:
+            for sch in self.facts.schedulers:
+                if sch.var == lr.id and sch.optimizer_var is None:
+                    sch.optimizer_var = opt_var
+
+    def _clip_kwargs(self, args: dict[str, V], line: int) -> None:
+        for key, kind in (("clipnorm", "norm"), ("global_clipnorm", "norm"), ("clipvalue", "value")):
+            if key in args:
+                self.facts.clips.append((kind, args[key], line))
+
+    def _keras_compile_fit(self, call: ast.Call, method: str) -> bool:
+        facts, line = self.facts, call.lineno
+        if method == "fit":
+            facts.backward_calls += 1
+            facts.opt_steps += 1
+            return True
+        kw = {k.arg: k.value for k in call.keywords if k.arg}
+        if "optimizer" not in kw and "loss" not in kw:
+            return False
+        opt = kw.get("optimizer")
+        if isinstance(opt, ast.Constant) and isinstance(opt.value, str):
+            name = {"adam": "Adam", "adamw": "AdamW", "sgd": "SGD", "rmsprop": "RMSprop", "adagrad": "Adagrad",
+                    "nadam": "Nadam", "adamax": "Adamax", "lion": "Lion"}.get(opt.value.lower(), opt.value)
+            facts.optimizers.append(RawOptimizer(name, f"keras.optimizers.{name}", None, line, {}, []))
+        loss = kw.get("loss")
+        if isinstance(loss, ast.Constant) and isinstance(loss.value, str):
+            facts.losses.append(RawLoss(loss.value, None, None, line, {}))
+        return True
+
     def on_call(self, call: ast.Call, targets: list[ast.expr] | None) -> None:
         f = call.func
         q = self.index.qualname(self.mod, f)
@@ -373,6 +510,11 @@ class ScriptExecutor:
                     kwargs.update(dict(mapping_items(self.ev.eval(kw.value))))
             facts.module_inits.append(ModuleInit(ci.key, args, kwargs, line, self.mod.rel))
             return
+        if q and q.startswith(("keras.", "optax.", "tensorflow.", "jax.")) and self._framework_call(call, q, tail, var):
+            return
+        if isinstance(f, ast.Attribute) and f.attr in ("compile", "fit") and not (q or "").startswith("torch."):
+            if self._keras_compile_fit(call, f.attr):
+                return
         # Optimizers
         if q and (
             (q.startswith("torch.optim.") and not q.startswith("torch.optim.lr_scheduler") and tail[:1].isupper())

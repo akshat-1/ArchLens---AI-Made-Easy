@@ -100,7 +100,7 @@ def inspect_repo(
     effective, notes = resolve_tier(tier, settings, python)
     fail_sev = "error" if settings.environment.mode == "strict" else "warning"
     banners: list[tuple[str, str, str]] = [("TIER_UNAVAILABLE", "info", n) for n in notes]
-    t1 = analyze_tier1(repo, entry or settings.model.entry)
+    t1 = analyze_tier1(repo, entry or settings.model.entry, settings.model.input_shapes)
     ir = t1.ir
     cached = False
     tier2_payload = None

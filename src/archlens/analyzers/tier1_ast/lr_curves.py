@@ -128,6 +128,136 @@ def scheduler_fn(name: str, args: dict[str, Any], base_lr: float) -> tuple[Calla
             return base_lr * max(0.0, 0.5 * (1 + math.cos(math.pi * cycles * 2.0 * prog)))
 
         return f, total
+    return _framework_schedule(name, args)
+
+
+def _framework_schedule(name: str, a: dict[str, Any]) -> tuple[Callable[[int], float], int] | None:
+    """Keras ``optimizers.schedules.*`` and optax schedules: they carry their own learning rates."""
+    if name == "ExponentialDecay" or name == "InverseTimeDecay":
+        lr0, steps, rate = _num(a, "initial_learning_rate"), _num(a, "decay_steps"), _num(a, "decay_rate")
+        if None in (lr0, steps, rate) or not steps:
+            return None
+        stair = a.get("staircase") is True
+
+        def f(t: int) -> float:
+            p = t // steps if stair else t / steps
+            return lr0 * rate**p if name == "ExponentialDecay" else lr0 / (1 + rate * p)
+
+        return f, int(steps * 5)
+    if name == "CosineDecay":
+        lr0, steps = _num(a, "initial_learning_rate"), _num(a, "decay_steps")
+        alpha, wt, ws = _num(a, "alpha", 0.0), _num(a, "warmup_target"), _num(a, "warmup_steps", 0)
+        if lr0 is None or not steps:
+            return None
+        peak = wt if wt is not None else lr0
+
+        def f(t: int) -> float:
+            if ws and t < ws:
+                return lr0 + (peak - lr0) * t / ws
+            p = min(t - ws, steps) / steps
+            return peak * ((1 - alpha) * 0.5 * (1 + math.cos(math.pi * p)) + alpha)
+
+        return f, int(ws + steps)
+    if name == "CosineDecayRestarts":
+        lr0, first = _num(a, "initial_learning_rate"), _num(a, "first_decay_steps")
+        tm, mm, alpha = _num(a, "t_mul", 2.0), _num(a, "m_mul", 1.0), _num(a, "alpha", 0.0)
+        if lr0 is None or not first:
+            return None
+
+        def f(t: int) -> float:
+            length, start, scale = first, 0, 1.0
+            while t >= start + length:
+                start += length
+                length *= tm
+                scale *= mm
+            p = (t - start) / length
+            return lr0 * scale * ((1 - alpha) * 0.5 * (1 + math.cos(math.pi * p)) + alpha)
+
+        return f, int(first * (1 + tm + tm * tm))
+    if name == "PiecewiseConstantDecay":
+        b, v = a.get("boundaries"), a.get("values")
+        if not isinstance(b, list) or not isinstance(v, list) or len(v) != len(b) + 1:
+            return None
+        return (lambda t: v[sum(1 for x in b if t > x)]), int(b[-1] * 1.25) + 1 if b else 10
+    if name == "PolynomialDecay":
+        lr0, steps = _num(a, "initial_learning_rate"), _num(a, "decay_steps")
+        end, pw = _num(a, "end_learning_rate", 0.0001), _num(a, "power", 1.0)
+        if lr0 is None or not steps:
+            return None
+        return (lambda t: (lr0 - end) * (1 - min(t, steps) / steps) ** pw + end), int(steps * 1.2)
+    # ---- optax
+    if name == "constant_schedule":
+        v = _num(a, "value")
+        return ((lambda t: v), DEFAULT_HORIZON) if v is not None else None
+    if name == "linear_schedule":
+        i, e, n, b = _num(a, "init_value"), _num(a, "end_value"), _num(a, "transition_steps"), _num(a, "transition_begin", 0)
+        if None in (i, e) or not n:
+            return None
+        return (lambda t: i + (e - i) * min(max(t - b, 0), n) / n), int(b + n * 1.2)
+    if name == "cosine_decay_schedule":
+        i, n, alpha, ex = _num(a, "init_value"), _num(a, "decay_steps"), _num(a, "alpha", 0.0), _num(a, "exponent", 1.0)
+        if i is None or not n:
+            return None
+        return (lambda t: i * ((1 - alpha) * (0.5 * (1 + math.cos(math.pi * min(t, n) / n))) ** ex + alpha)), n
+    if name == "warmup_cosine_decay_schedule":
+        i, pk, w, n = _num(a, "init_value"), _num(a, "peak_value"), _num(a, "warmup_steps"), _num(a, "decay_steps")
+        end, ex = _num(a, "end_value", 0.0), _num(a, "exponent", 1.0)
+        if None in (i, pk, w) or not n:
+            return None
+
+        def f(t: int) -> float:
+            if t < w:
+                return i + (pk - i) * t / max(1, w)
+            p = min(t - w, n - w) / max(1, n - w)
+            return end + (pk - end) * (0.5 * (1 + math.cos(math.pi * p))) ** ex
+
+        return f, n
+    if name in ("exponential_decay", "warmup_exponential_decay_schedule"):
+        warm = name.startswith("warmup")
+        i, n, rate = _num(a, "init_value"), _num(a, "transition_steps"), _num(a, "decay_rate")
+        pk, w = _num(a, "peak_value", i), _num(a, "warmup_steps", 0) if warm else 0
+        b, end, stair = _num(a, "transition_begin", 0), _num(a, "end_value"), a.get("staircase") is True
+        if None in (i, rate) or not n:
+            return None
+        start = pk if warm else i
+
+        def f(t: int) -> float:
+            if warm and t < w:
+                return i + (pk - i) * t / max(1, w)
+            s = max(t - w - b, 0)
+            v = start * rate ** ((s // n) if stair else s / n)
+            if end is not None:
+                v = max(v, end) if rate < 1 else min(v, end)
+            return v
+
+        return f, int(w + b + n * 5)
+    if name == "polynomial_schedule":
+        i, e, pw, n, b = (_num(a, "init_value"), _num(a, "end_value"), _num(a, "power", 1.0),
+                          _num(a, "transition_steps"), _num(a, "transition_begin", 0))
+        if None in (i, e) or not n:
+            return None
+        return (lambda t: (i - e) * (1 - min(max(t - b, 0), n) / n) ** pw + e), int(b + n * 1.2)
+    if name == "piecewise_constant_schedule":
+        i, bs = _num(a, "init_value"), a.get("boundaries_and_scales")
+        if i is None or not isinstance(bs, dict):
+            return None
+        marks = sorted((int(k), float(v)) for k, v in bs.items())
+
+        def f(t: int) -> float:
+            v = i
+            for m, sc in marks:
+                if t >= m:
+                    v *= sc
+            return v
+
+        return f, int(marks[-1][0] * 1.25) + 1 if marks else 10
+    if name == "cosine_onecycle_schedule":
+        n, pk = _num(a, "transition_steps"), _num(a, "peak_value")
+        if not n or pk is None:
+            return None
+        return scheduler_fn("OneCycleLR", {"max_lr": pk, "total_steps": n, "pct_start": _num(a, "pct_start", 0.3),
+                                           "div_factor": _num(a, "div_factor", 25.0),
+                                           "final_div_factor": _num(a, "final_div_factor", 1e4)}, pk)
     return None
 
 
@@ -138,13 +268,17 @@ def lr_curve(
     nested: list[tuple[str, dict[str, Any]]] | None = None,
 ) -> tuple[list[tuple[int, float]] | None, str | None]:
     """Compute a sampled curve; returns (points, note)."""
-    if base_lr is None or not isinstance(base_lr, int | float):
+    own_lr = name[:1].isupper() and name.endswith(("Decay", "Restarts")) or name.endswith("_schedule") or name in (
+        "exponential_decay", "join_schedules")  # Keras / optax schedules carry their own learning rates
+    if (base_lr is None or not isinstance(base_lr, int | float)) and not own_lr:
         base_lr = 1.0
         note = "base LR unresolved; curve normalized to 1.0"
+    elif base_lr is None or not isinstance(base_lr, int | float):
+        base_lr, note = 1.0, None
     else:
         note = None
-    if name == "SequentialLR" and nested:
-        ms = args.get("milestones")
+    if name in ("SequentialLR", "join_schedules") and nested:
+        ms = args.get("milestones", args.get("boundaries"))
         if not isinstance(ms, list) or len(ms) != len(nested) - 1:
             return None, "SequentialLR milestones unresolved"
         fns = []

@@ -46,3 +46,31 @@ def lint_optimizers(facts: dict[str, ScriptFacts], norm_node: str | None, sink: 
                 rel, opt.line, norm_node,
                 "Filter 1D parameters (norm weights, biases) into a weight_decay=0.0 param group.",
             )
+
+
+def lint_optimizers_framework(facts: dict[str, ScriptFacts], norm_node: str | None, sink: DiagSink,
+                              framework: str) -> None:
+    """Keras AdamW / optax.adamw decay every weight (norm scales and biases too) unless told not to."""
+    if framework == "pytorch" or norm_node is None:
+        return
+    for rel, f in facts.items():
+        for opt in f.optimizers:
+            if opt.name not in ("AdamW", "NAdamW", "Lion", "LAMB") or not opt.class_ref:
+                continue
+            wd = opt.args.get("weight_decay")
+            if wd is not None and wd.known and not wd.value:
+                continue
+            if opt.class_ref.startswith("optax.") and "mask" not in opt.args:
+                sink.add("NORM_WEIGHT_DECAY", "warning", "ml_lint",
+                         f"optax.{opt.class_ref.rsplit('.', 1)[-1]} applies weight decay to every parameter, "
+                         "including LayerNorm/BatchNorm scales and biases (no `mask=`).", rel, opt.line, norm_node,
+                         "Pass mask=lambda p: jax.tree_util.tree_map(lambda x: x.ndim > 1, p).")
+            elif opt.class_ref.startswith("keras.") and not _mentions(rel, f, "exclude_from_weight_decay"):
+                sink.add("NORM_WEIGHT_DECAY", "warning", "ml_lint",
+                         f"Keras {opt.name} decays every trainable variable, including normalization scales "
+                         "and biases.", rel, opt.line, norm_node,
+                         "Call optimizer.exclude_from_weight_decay(var_names=['bias', 'norm', 'gamma', 'beta']).")
+
+
+def _mentions(rel: str, f: ScriptFacts, text: str) -> bool:
+    return text in getattr(f, "source", "")

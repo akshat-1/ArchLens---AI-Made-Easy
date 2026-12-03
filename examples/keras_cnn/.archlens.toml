@@ -1,0 +1,4 @@
+# Keras / Flax layers infer their input sizes, so tell ArchLens what the model is fed
+# (batch first, channels last).
+[model]
+input_shapes = { x = [1, 32, 32, 3] }

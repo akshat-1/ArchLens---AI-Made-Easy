@@ -30,10 +30,12 @@ Framework = Literal["pytorch", "tensorflow", "jax"]
 FRAMEWORKS: dict[str, dict[str, Any]] = {
     "pytorch": {"label": "PyTorch", "file": "model.py", "analyzable": True,
                 "note": "Full ArchLens support after saving: graph, Tier 2 shapes, profiling, Edit page."},
-    "tensorflow": {"label": "TensorFlow / Keras", "file": "model.py", "analyzable": False,
-                   "note": "Generates a tf.keras.Model subclass. ArchLens analysis is PyTorch-only."},
-    "jax": {"label": "JAX / Flax", "file": "model.py", "analyzable": False,
-            "note": "Generates a flax.linen Module. ArchLens analysis is PyTorch-only."},
+    "tensorflow": {"label": "TensorFlow / Keras", "file": "model.py", "analyzable": True,
+                   "note": "Generates a keras.Model subclass. After saving: graph, lints and Tier 2 shapes "
+                           "(profiling and the Edit page are PyTorch-only for now)."},
+    "jax": {"label": "JAX / Flax", "file": "model.py", "analyzable": True,
+            "note": "Generates a flax.linen Module. After saving: graph, lints and Tier 2 shapes "
+                    "(profiling and the Edit page are PyTorch-only for now)."},
 }
 Kind = Literal["image", "seq", "tokens", "vec", "nodes"]
 KIND_LABEL = {"image": "an image (channels × height × width)", "seq": "a sequence (T, D)", "tokens": "token ids (T)",

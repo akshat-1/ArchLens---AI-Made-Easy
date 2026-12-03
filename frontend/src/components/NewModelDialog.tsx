@@ -92,7 +92,7 @@ export function NewModelDialog({ onClose }: { onClose: () => void }) {
               {cat?.frameworks.map((f) => (
                 <button key={f.id} role="radio" aria-checked={fw === f.id} className={`nm-card${fw === f.id ? " sel" : ""}`} onClick={() => setFw(f.id)}>
                   <b>{f.label}</b>
-                  <span className="hint">{f.analyzable ? "full ArchLens analysis" : "code generation"}</span>
+                  <span className="hint">{f.id === "pytorch" ? "full ArchLens analysis" : f.analyzable ? "graph, lints and shapes" : "code generation"}</span>
                 </button>
               ))}
             </div>

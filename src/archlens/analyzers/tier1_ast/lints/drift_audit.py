@@ -57,12 +57,13 @@ def _normalize(transforms: list[tuple[str, dict, int]]) -> tuple[tuple | None, i
     return None, None
 
 
-def audit(index: RepoIndex, facts: dict[str, ScriptFacts], has_batchnorm: bool, sink: DiagSink) -> None:
+def audit(index: RepoIndex, facts: dict[str, ScriptFacts], has_batchnorm: bool, sink: DiagSink,
+          framework: str = "pytorch") -> None:
     trains = [f for f in facts.values() if f.role == "train"]
     evals = [f for f in facts.values() if f.role == "eval"]
 
-    # ---- eval mode / no-grad
-    for f in facts.values():
+    # ---- eval mode / no-grad (PyTorch: Keras / Flax pass training / deterministic flags instead)
+    for f in (facts.values() if framework == "pytorch" else ()):
         for label, calls, evals_ in _eval_contexts(f):
             if not calls:
                 continue
@@ -140,7 +141,7 @@ def audit(index: RepoIndex, facts: dict[str, ScriptFacts], has_batchnorm: bool, 
                     )
 
     # ---- BatchNorm under DDP without SyncBatchNorm
-    if has_batchnorm and not any(f.sync_bn for f in facts.values()):
+    if framework == "pytorch" and has_batchnorm and not any(f.sync_bn for f in facts.values()):
         for tr in facts.values():
             for line in tr.ddp_lines:
                 sink.add(

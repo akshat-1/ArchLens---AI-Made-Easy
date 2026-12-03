@@ -417,8 +417,19 @@ class Evaluator:
             return V(DictV(items), "literal", self.loc(node), self.text(node))
         if isinstance(node, ast.Call):
             return self._call(node)
-        if isinstance(node, ast.JoinedStr):
-            return V(expr=self.text(node))
+        if isinstance(node, ast.JoinedStr):  # f"blocks_{i}" with known parts
+            parts: list[str] = []
+            for v in node.values:
+                if isinstance(v, ast.Constant):
+                    parts.append(str(v.value))
+                    continue
+                if not isinstance(v, ast.FormattedValue) or v.format_spec is not None or v.conversion != -1:
+                    return V(expr=self.text(node))
+                sub = self.eval(v.value)
+                if not sub.known or not isinstance(sub.value, str | int | float | bool):
+                    return V(expr=self.text(node))
+                parts.append(str(sub.value))
+            return V("".join(parts), "expression", self.loc(node), self.text(node))
         return V(expr=self.text(node))
 
     def _attribute(self, node: ast.Attribute) -> V:

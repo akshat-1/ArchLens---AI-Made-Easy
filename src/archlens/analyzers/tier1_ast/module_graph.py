@@ -11,7 +11,8 @@ import ast
 from dataclasses import dataclass, field
 from typing import Any
 
-from archlens.analyzers.tier1_ast.catalog import TORCH_LAYERS, LayerInfo, torch_layer
+from archlens.analyzers.tier1_ast.catalog import TORCH_LAYERS, LayerInfo, layer_info
+from archlens.analyzers.tier1_ast.frameworks import profile
 from archlens.analyzers.tier1_ast.indexer import ClassInfo, PyModule, RepoIndex
 from archlens.analyzers.tier1_ast.values import (
     UNKNOWN,
@@ -61,6 +62,9 @@ class Inst:
     param_counts: dict[str, int | None] = field(default_factory=dict)
     opaque: bool = False  # unknown / external module
     has_super_init: bool = True
+    in_width: int | None = None  # last-dim size of the first input seen (Keras/Flax layers infer it)
+    lazy_unused: bool = False  # Keras / Flax layer never called: its weights are never created
+    framework: str = "torch"
 
     def child_id(self, name: str) -> str:
         return f"{self.id}.{name}" if self.id else name
@@ -97,6 +101,8 @@ class TreeBuilder:
     def bind_init(
         self, ci: ClassInfo, call_args: list[V], call_kwargs: dict[str, V]
     ) -> tuple[dict[str, V], ClassInfo | None, ast.FunctionDef | None]:
+        if ci.framework == "flax":
+            return self._bind_fields(ci, call_args, call_kwargs), None, None
         found = self.index.mro_method(ci, "__init__")
         if found is None:
             return {}, None, None
@@ -144,6 +150,32 @@ class TreeBuilder:
             env[a.kwarg.arg] = V(DictV(extra_kwargs), "expression")
         return env, owner, fn
 
+    def _bind_fields(self, ci: ClassInfo, call_args: list[V], call_kwargs: dict[str, V]) -> dict[str, V]:
+        """flax.linen modules are dataclasses: annotated class fields are the constructor args."""
+        env: dict[str, V] = {}
+        order: list[str] = []
+        for c in reversed(self.index.mro_classes(ci)):
+            ev = Evaluator(self.index, c.module, {}, self.configs)
+            for st in c.node.body:
+                if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                    name = st.target.id
+                    if name in ("parent", "name") or _is_classvar(st.annotation):
+                        continue
+                    if name not in order:
+                        order.append(name)
+                    if st.value is not None and not _is_field_call(st.value):
+                        dv = ev.eval(st.value)
+                        env[name] = V(dv.value, "default_arg" if dv.prov == "literal" else dv.prov, dv.ref, dv.expr, dv.config_key)
+                    elif name not in env:
+                        env[name] = V(expr=name)
+        for i, v in enumerate(call_args):
+            if i < len(order):
+                env[order[i]] = v
+        for k, v in call_kwargs.items():
+            if k in order:
+                env[k] = v
+        return env
+
     def _build_custom(
         self, inst: Inst, ci: ClassInfo, call_args: list[V], call_kwargs: dict[str, V]
     ) -> None:
@@ -152,12 +184,22 @@ class TreeBuilder:
             return
         self._stack.append(ci.key)
         try:
+            inst.framework = ci.framework
             env, owner, fn = self.bind_init(ci, call_args, call_kwargs)
             inst.params = {k: v for k, v in env.items() if not isinstance(v.value, DataclassInst)}
             for k, v in env.items():
                 if isinstance(v.value, DataclassInst):
                     for fk, fv in v.value.fields.items():
                         inst.params[f"{k}.{fk}"] = fv
+            if ci.framework == "flax":
+                inst.self_env.update(env)  # fields are read as self.<name> in setup() / __call__()
+                setup = self.index.mro_method(ci, "setup")
+                if setup is not None:
+                    saved_locals = getattr(self, "_local_modules", {})
+                    self._local_modules = {}
+                    _InitExec(self, inst, setup[0].module, {}).run(setup[1].body)
+                    self._local_modules = saved_locals
+                return
             if fn is None or owner is None:
                 return
             inst.has_super_init = _has_super_init(fn)
@@ -165,6 +207,10 @@ class TreeBuilder:
             self._local_modules = {}  # scope `layer = nn.X(...)` bindings to this __init__
             ex = _InitExec(self, inst, owner.module, env)
             ex.run(fn.body)
+            if ci.framework == "keras":  # weights / sublayers created lazily in build(input_shape)
+                build = self.index.mro_method(ci, "build")
+                if build is not None:
+                    _InitExec(self, inst, build[0].module, {}).run(build[1].body)
             self._local_modules = saved_locals
             # Inherited parent __init__ via super().__init__(...) in a local base class.
             for parent_call in ex.super_calls:
@@ -199,7 +245,9 @@ class TreeBuilder:
         rep = parent.repeat_count * max(1, repeat)
         if isinstance(expr, ast.Call):
             q = self.index.qualname(mod, expr.func)
-            info = torch_layer(q)
+            if q in INPUT_REFS:
+                return None  # keras.Input inside a Sequential list: an input spec, not a layer
+            info = layer_info(q)
             if info is not None and info.container:
                 cont = Inst(
                     id=parent.child_id(name), attr=name, label=q.rsplit(".", 1)[-1], op_type="Container",
@@ -216,6 +264,7 @@ class TreeBuilder:
                     source_init=loc, layer=info,
                 )
                 leaf.params = bind_layer_params(info, expr, ev)
+                leaf.framework = _fw(q)
                 if info.op_type == "TransformerStack":
                     self._expand_transformer_stack(leaf, expr, env, mod)
                 return leaf
@@ -554,9 +603,16 @@ class _InitExec:
         # nn.Parameter / buffers
         if isinstance(value, ast.Call):
             q = self.tb.index.qualname(self.mod, value.func)
-            if q in ("torch.nn.Parameter", "torch.nn.parameter.Parameter"):
+            if q in ("torch.nn.Parameter", "torch.nn.parameter.Parameter", "flax.nnx.Param", "flax.nnx.Variable",
+                     "tensorflow.Variable"):
                 self.inst.param_attrs[attr] = (loc, "Parameter")
                 self.inst.param_counts[attr] = _tensor_numel(self, value.args[0] if value.args else None)
+                return
+            f = value.func
+            if (isinstance(f, ast.Attribute) and f.attr in ("add_weight", "add_variable", "param")
+                    and isinstance(f.value, ast.Name) and f.value.id == "self"):
+                self.inst.param_attrs[attr] = (loc, "Parameter")
+                self.inst.param_counts[attr] = _weight_numel(self, value)
                 return
         if isinstance(value, ast.IfExp):
             child = self.tb.make_child(self.inst, attr, value, dict(self.env), self.mod)
@@ -566,7 +622,7 @@ class _InitExec:
         # Containers referencing previously built list vars
         if isinstance(value, ast.Call):
             q = self.tb.index.qualname(self.mod, value.func)
-            info = torch_layer(q)
+            info = layer_info(q)
             if info is not None and info.container:
                 cont = Inst(
                     id=self.inst.child_id(attr), attr=attr, label=q.rsplit(".", 1)[-1],
@@ -593,11 +649,12 @@ class _InitExec:
             specs = [sp for sp in specs if _spec_is_module(self.tb, sp, self.mod)]
             if specs:
                 kind = "dict" if isinstance(value, ast.Dict | ast.DictComp) else "list"
+                tracked = profile(self.inst.framework).auto_tracks_lists  # Keras / Flax register these
                 cont = Inst(
-                    id=self.inst.child_id(attr), attr=attr, label=f"{kind} (unregistered)",
+                    id=self.inst.child_id(attr), attr=attr, label=kind if tracked else f"{kind} (unregistered)",
                     op_type="Container", kind="container", class_ref=None, parent=self.inst,
-                    repeat_count=self.inst.repeat_count, editability="params_only", source_init=loc,
-                    container=kind, unregistered=True,
+                    repeat_count=self.inst.repeat_count, editability="editable" if tracked else "params_only",
+                    source_init=loc, container=kind, unregistered=not tracked, framework=self.inst.framework,
                 )
                 self.tb.add_specs(cont, specs, self.mod)
                 self.inst.children[attr] = cont
@@ -610,7 +667,7 @@ def _spec_is_module(tb: TreeBuilder, sp: ChildSpec, mod: PyModule) -> bool:
     if not isinstance(sp.expr, ast.Call):
         return False
     q = tb.index.qualname(mod, sp.expr.func)
-    if torch_layer(q) is not None:
+    if layer_info(q) is not None:
         return True
     ci = tb.index.class_for(q)
     return ci is not None and ci.is_module
@@ -701,6 +758,46 @@ def _has_super_init(fn: ast.FunctionDef) -> bool:
 
 def layer_info_for(name: str) -> LayerInfo | None:
     return TORCH_LAYERS.get(name)
+
+
+INPUT_REFS = {"keras.Input", "keras.layers.Input", "keras.layers.InputLayer"}
+
+
+def _fw(ref: str | None) -> str:
+    from archlens.analyzers.tier1_ast.frameworks import framework_of
+
+    return framework_of(ref) or "torch"
+
+
+def _is_classvar(ann: ast.expr) -> bool:
+    t = ann.value if isinstance(ann, ast.Subscript) else ann
+    return (isinstance(t, ast.Name) and t.id == "ClassVar") or (isinstance(t, ast.Attribute) and t.attr == "ClassVar")
+
+
+def _is_field_call(v: ast.expr) -> bool:
+    return isinstance(v, ast.Call) and getattr(v.func, "id", getattr(v.func, "attr", "")) == "field"
+
+
+def _weight_numel(ex: _InitExec, call: ast.Call) -> int | None:
+    """numel of ``self.add_weight(shape=(a, b))`` (Keras) / ``self.param("w", init, (a, b))`` (Flax)."""
+    shape = next((kw.value for kw in call.keywords if kw.arg == "shape"), None)
+    if shape is None:
+        f = call.func
+        idx = 2 if isinstance(f, ast.Attribute) and f.attr == "param" else 1
+        shape = call.args[idx] if len(call.args) > idx else (call.args[0] if f.attr != "param" and call.args and
+                                                            not isinstance(call.args[0], ast.Constant) else None)
+    if shape is None:
+        return None
+    v = ex.ev.eval(shape)
+    if not v.known:
+        return None
+    dims = v.value if isinstance(v.value, list | tuple) else [v.value]
+    n = 1
+    for d in dims:
+        if not isinstance(d, int) or isinstance(d, bool):
+            return None
+        n *= d
+    return n
 
 
 def _tensor_numel(ex: _InitExec, e: ast.expr | None) -> int | None:

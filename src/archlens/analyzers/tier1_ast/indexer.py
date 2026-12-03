@@ -6,7 +6,8 @@ import ast
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from archlens.analyzers.tier1_ast.catalog import is_torch_module_base
+from archlens.analyzers.tier1_ast.catalog import module_base_framework
+from archlens.analyzers.tier1_ast.frameworks import normalize_framework_ref
 from archlens.repo import iter_repo_files
 
 # Third-party bases that are nn.Module subclasses.
@@ -20,7 +21,9 @@ EXTERNAL_MODULE_BASES = {
 
 
 def normalize_ref(ref: str) -> str:
-    """Collapse internal torch paths to their public names."""
+    """Collapse internal torch / keras / flax paths to their public names."""
+    if not ref.startswith("torch."):
+        return normalize_framework_ref(ref)
     if ref.startswith("torch.nn.modules."):
         return "torch.nn." + ref.rsplit(".", 1)[-1]
     if ref.startswith("torch.optim.") and ref.count(".") == 3 and not ref.startswith(
@@ -93,6 +96,7 @@ class ClassInfo:
     methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = field(default_factory=dict)
     is_module: bool = False
     is_dataclass: bool = False
+    framework: str = "torch"  # torch | keras | flax | nnx (see frameworks.py)
 
     @property
     def line_span(self) -> tuple[int, int]:
@@ -230,14 +234,21 @@ class RepoIndex:
                     continue
                 for b in ci.base_refs:
                     other = self.classes.get(b)
-                    if (
-                        is_torch_module_base(b)
-                        or b in EXTERNAL_MODULE_BASES
-                        or (other is not None and other.is_module)
-                    ):
+                    fw = module_base_framework(b)
+                    if fw is None and b in EXTERNAL_MODULE_BASES:
+                        fw = "torch"
+                    if fw is None and other is not None and other.is_module:
+                        fw = other.framework
+                    if fw is not None:
                         ci.is_module = True
+                        ci.framework = fw
+                        if fw == "flax":
+                            ci.is_dataclass = True  # linen modules are dataclasses
                         changed = True
                         break
+
+    def frameworks(self) -> set[str]:
+        return {c.framework for c in self.classes.values() if c.is_module}
 
     # -------------------------------------------------------------- resolution
     def qualname(self, mod: PyModule, expr: ast.AST) -> str | None:

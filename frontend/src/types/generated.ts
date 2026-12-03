@@ -21,6 +21,7 @@ export type Edges = Edge[];
 export type IrVersion = string;
 export type ClassName = string;
 export type FilePath = string;
+export type Framework = "pytorch" | "tensorflow" | "jax";
 /**
  * @minItems 2
  * @maxItems 2
@@ -229,6 +230,7 @@ export interface Edge {
 export interface ModelMeta {
   class_name: ClassName;
   file_path: FilePath;
+  framework?: Framework;
   line_span: LineSpan;
   total_flops?: TotalFlops;
   total_params?: TotalParams;

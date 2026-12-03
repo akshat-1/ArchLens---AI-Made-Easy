@@ -1,4 +1,10 @@
-"""Static parameter-count estimates for known torch layers (Tier 1; Tier 2 gives exact counts)."""
+"""Static parameter-count estimates for known layers (Tier 1; Tier 2 gives exact counts).
+
+PyTorch layers state their input size; Keras and Flax layers infer it, so their counts use the
+input width found while tracing the forward pass (``Inst.in_width``). Each framework's own
+convention is followed: Keras counts BatchNorm moving statistics (as ``model.count_params()``
+does) and uses a single recurrent bias; Flax counts the ``params`` collection only.
+"""
 
 from __future__ import annotations
 
@@ -30,6 +36,13 @@ def _prod(x: Any) -> int | None:
 def leaf_params(inst: Inst) -> int | None:
     if inst.layer is None:
         return None
+    if inst.framework != "torch":
+        if inst.lazy_unused:
+            return 0
+        try:
+            return _framework_leaf_params(inst)
+        except TypeError:
+            return None
     name = inst.label
     p = inst.params
     op = inst.layer.op_type
@@ -92,6 +105,100 @@ def leaf_params(inst: Inst) -> int | None:
             return _get(p, "num_parameters", 1)
     except TypeError:
         return None
+    return None
+
+
+_FREE = _PARAM_FREE | {"Pad", "Add", "Sub", "Mul", "Concat", "MatMul", "Container"}
+
+
+def _kernel(k: Any, dims: int) -> int | None:
+    if isinstance(k, int) and not isinstance(k, bool):
+        return k**dims
+    return _prod(k)
+
+
+def _conv_dims(label: str, default: int = 2) -> int:
+    for d in (1, 2, 3):
+        if f"{d}D" in label:
+            return d
+    return default
+
+
+def _framework_leaf_params(inst: Inst) -> int | None:
+    name, p, op, fw = inst.label, inst.params, inst.layer.op_type, inst.framework  # type: ignore[union-attr]
+    w = inst.in_width
+    if op in _FREE and name not in ("PReLU",):
+        return 0
+    if op == "Function" or op == "External" or name in ("PReLU", "Normalization", "Bidirectional", "RNN"):
+        return None
+    if fw == "keras":
+        bias = _get(p, "use_bias", True)
+        if name in ("Dense",):
+            u = _get(p, "units")
+            return w * u + (u if bias else 0)
+        if name == "Embedding":
+            return _get(p, "input_dim") * _get(p, "output_dim")
+        if name.startswith(("Conv", "Convolution")) and "Transpose" not in name:
+            f, g = _get(p, "filters"), _get(p, "groups", 1)
+            return _kernel(_get(p, "kernel_size"), _conv_dims(name)) * (w // g) * f + (f if bias else 0)
+        if "Transpose" in name:
+            f = _get(p, "filters")
+            return _kernel(_get(p, "kernel_size"), _conv_dims(name)) * w * f + (f if bias else 0)
+        if name.startswith("DepthwiseConv"):
+            dm = _get(p, "depth_multiplier", 1)
+            return _kernel(_get(p, "kernel_size"), _conv_dims(name)) * w * dm + (w * dm if bias else 0)
+        if name.startswith("SeparableConv"):
+            f, dm = _get(p, "filters"), _get(p, "depth_multiplier", 1)
+            return _kernel(_get(p, "kernel_size"), _conv_dims(name)) * w * dm + w * dm * f + (f if bias else 0)
+        if name in ("LayerNormalization", "GroupNormalization"):
+            return w * ((1 if _get(p, "center", True) else 0) + (1 if _get(p, "scale", True) else 0))
+        if name == "RMSNormalization":
+            return w
+        if name == "UnitNormalization":
+            return 0
+        if name == "BatchNormalization":
+            return w * (2 + (1 if _get(p, "center", True) else 0) + (1 if _get(p, "scale", True) else 0))
+        if name == "MultiHeadAttention":
+            h, kd = _get(p, "num_heads"), _get(p, "key_dim")
+            vd = _get(p, "value_dim") or kd
+            out = _get(p, "output_shape") or w
+            qk = 2 * (w * h * kd + (h * kd if bias else 0))
+            return qk + w * h * vd + (h * vd if bias else 0) + h * vd * out + (out if bias else 0)
+        if name in ("LSTM", "GRU", "SimpleRNN"):
+            u = _get(p, "units")
+            if name == "GRU":  # reset_after=True (the default) keeps two bias vectors
+                return 3 * (w * u + u * u + 2 * u)
+            g = 4 if name == "LSTM" else 1
+            return g * (w * u + u * u + u)
+        return None
+    # ---- Flax (linen infers input sizes; nnx states them like torch)
+    if fw == "nnx":
+        w = _get(p, "in_features") or _get(p, "num_features") or w
+    bias = _get(p, "use_bias", True)
+    if name in ("Dense", "Linear"):
+        o = _get(p, "features") if fw == "flax" else _get(p, "out_features")
+        return w * o + (o if bias else 0)
+    if name == "Embed":
+        return _get(p, "num_embeddings") * _get(p, "features")
+    if name in ("Conv", "ConvTranspose"):
+        o = _get(p, "features") if fw == "flax" else _get(p, "out_features")
+        g = _get(p, "feature_group_count", 1)
+        k = _prod(_get(p, "kernel_size"))
+        return k * (w // g) * o + (o if bias else 0)
+    if name in ("LayerNorm", "GroupNorm", "BatchNorm"):
+        return w * ((1 if _get(p, "use_bias", True) else 0) + (1 if _get(p, "use_scale", True) else 0))
+    if name == "RMSNorm":
+        return w if _get(p, "use_scale", True) else 0
+    if name in ("MultiHeadDotProductAttention", "MultiHeadAttention", "SelfAttention"):
+        qkv = _get(p, "qkv_features") or w
+        out = _get(p, "out_features") or w
+        return 3 * (w * qkv + (qkv if bias else 0)) + qkv * out + (out if bias else 0)
+    if name in ("LSTMCell", "OptimizedLSTMCell", "GRUCell", "SimpleCell"):
+        h = _get(p, "features") or _get(p, "hidden_features")
+        if name == "GRUCell":
+            return 3 * (w * h + h) + 3 * h * h + h
+        g = 4 if "LSTM" in name else 1
+        return g * (w * h + h * h + h)
     return None
 
 

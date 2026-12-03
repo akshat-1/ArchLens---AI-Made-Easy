@@ -377,6 +377,14 @@ def create_app(state: AppState) -> FastAPI:
             return TASK_TITLES.get(tasks[0], tasks[0])
         return f"Profile: {len(tasks)} tasks ({', '.join(tasks)})"
 
+    def _require_pytorch(p: Project, what: str) -> None:
+        ir = p.analyze()
+        fw = ir.model_meta.framework if ir.model_meta is not None else "pytorch"
+        if fw != "pytorch":
+            label = {"tensorflow": "TensorFlow / Keras", "jax": "JAX / Flax"}.get(fw, fw)
+            raise HTTPException(400, f"{what} is PyTorch-only for now; this is a {label} model "
+                                     "(its graph, lints and Tier 2 shapes are available).")
+
     @app.post("/api/projects/{pid}/jobs")
     def submit_job(pid: str, req: JobRequest) -> dict[str, Any]:
         from archlens.jobs import tasks as T
@@ -384,6 +392,7 @@ def create_app(state: AppState) -> FastAPI:
         p = state.get(pid)
         if p.read_only:
             raise HTTPException(403, "read-only session: jobs are disabled")
+        _require_pytorch(p, "Weight checks and profiling")
         p.analyze()
         ctx = p.job_ctx()
         run, quick = (T.weights_run, T.weights_quick) if req.kind == "weights" else (T.profile_run, T.profile_quick)
@@ -564,6 +573,7 @@ def create_app(state: AppState) -> FastAPI:
     def get_palette(pid: str) -> dict[str, Any]:
         from archlens.editor.palette import palette
 
+        _require_pytorch(state.get(pid), "The Edit page")
         return palette(state.get(pid).analyze())
 
     def _verify(p: Project, patch: EditPatch, quick: bool):
@@ -582,6 +592,7 @@ def create_app(state: AppState) -> FastAPI:
     @app.post("/api/projects/{pid}/edit/verify")
     def edit_verify(pid: str, patch: EditPatch, quick: bool = False) -> dict[str, Any]:
         p = state.get(pid)
+        _require_pytorch(p, "The Edit page")
         res = _verify(p, patch, quick)
         if not quick and res.report.ok:
             p.verified = {_digest(patch): res}  # keep only the latest full verification
@@ -595,6 +606,7 @@ def create_app(state: AppState) -> FastAPI:
         if state.read_only:
             raise HTTPException(403, "read-only session")
         p = state.get(pid)
+        _require_pytorch(p, "The Edit page")
         res = p.verified.pop(_digest(patch), None) or _verify(p, patch, quick=False)
         if not res.report.ok:
             return JSONResponse({"applied": False, **_verify_payload(res)}, status_code=422)

@@ -23,7 +23,10 @@ export function App() {
   const setNewOpen = useStore((s) => s.setNewOpen);
   useEffect(() => { init(); }, [init]);
 
-  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit", true], ["lab", "Lab", true], ["build", "Build", true]];
+  const fw = (ir?.model_meta?.framework as string | undefined) ?? "pytorch";
+  const torchOnly = fw !== "pytorch";  // Edit page and Lab jobs are PyTorch-only for now
+  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit", !torchOnly], ["lab", "Lab", !torchOnly], ["build", "Build", true]];
+  useEffect(() => { if (torchOnly && (tab === "edit" || tab === "lab")) setTab("inspect"); }, [torchOnly, tab, setTab]);
   const jobToast = useJobs((s) => s.toast);
   const running = useJobs((s) => s.jobs.filter((j) => j.status === "running" || j.status === "queued").length);
   const loadJobs = useJobs((s) => s.load);
@@ -58,10 +61,11 @@ export function App() {
         <nav className="tabs">
           {tabs.map(([id, label, enabled]) => (
             <button key={id} className={tab === id ? "active" : ""} disabled={!enabled} onClick={() => setTab(id)}
-              title={enabled ? undefined : "Bidirectional Edit Mode arrives in v0.2"}>{label}{id === "lab" && running ? <span className="dot-live" aria-label={`${running} job(s) running`} /> : null}</button>
+              title={enabled ? undefined : `${label} is PyTorch-only for now (this is a ${FW_LABEL[fw] ?? fw} model)`}>{label}{id === "lab" && running ? <span className="dot-live" aria-label={`${running} job(s) running`} /> : null}</button>
           ))}
         </nav>
         <span className="spacer" />
+        {ir?.model_meta && torchOnly && <span className="badge fw-badge" title={FW_LABEL[fw]}>{FW_SHORT[fw] ?? fw}</span>}
         {ir?.model_meta && <span className="badge">{ir.model_meta.class_name as string}</span>}
         {ir && <span className="badge accent">Tier {(ir.active_tiers as number[] ?? [1]).join("+")}</span>}
         {nErr > 0 && <span className="badge error">{nErr} error{nErr > 1 ? "s" : ""}</span>}
@@ -90,3 +94,6 @@ export function App() {
     </div>
   );
 }
+
+const FW_LABEL: Record<string, string> = { pytorch: "PyTorch", tensorflow: "TensorFlow / Keras", jax: "JAX / Flax" };
+const FW_SHORT: Record<string, string> = { pytorch: "PyTorch", tensorflow: "Keras", jax: "Flax" };

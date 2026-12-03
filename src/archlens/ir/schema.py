@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-IR_VERSION = "1.1.0"
+IR_VERSION = "1.2.0"
 
 Editability = Literal["editable", "params_only", "managed"]
 NodeKind = Literal["module", "container", "op", "input", "output", "param"]
@@ -119,6 +119,7 @@ class ModelMeta(_Frozen):
     class_name: str
     file_path: str
     line_span: tuple[int, int]
+    framework: Literal["pytorch", "tensorflow", "jax"] = "pytorch"
     total_params: int | None = None
     trainable_params: int | None = None
     total_flops: int | None = None

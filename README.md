@@ -23,6 +23,9 @@ CPU or GPU. It exports paper-ready figures, edits the architecture back into you
 (comment-preserving), builds new models block by block, packs everything into a shareable report,
 and comments architecture diffs on pull requests.
 
+**TensorFlow / Keras and JAX / Flax** models get the static tier too: graph, parameter counts,
+training recipe and lints ([details](#tensorflow-and-jax)).
+
 Everything runs on your machine. ArchLens itself never imports torch and never installs anything
 into your environments.
 
@@ -55,14 +58,14 @@ ArchLens works in four tiers. Each is optional and each adds detail:
 | | |
 |---|---|
 | 🔎 **Inspect** | Collapsible graph with ×N repeated blocks, colour-by metrics, click-to-source (`__init__` and `forward()` side by side), and every hyperparameter traced to its literal, config key, dataclass default or argparse default. |
-| 🩺 **Lint & drift audit** | 13 ML-specific checks, e.g. layers never used, missing `model.eval()`, weight decay on norms, train/eval preprocessing drift, host syncs inside `forward()` ([full list](#lint-codes)). |
+| 🩺 **Lint & drift audit** | 15 ML-specific checks, e.g. layers never used, missing `model.eval()`, weight decay on norms, train/eval preprocessing drift, host syncs inside `forward()` ([full list](#lint-codes)). |
 | 📈 **Training recipe** | Optimizers and param groups, LR schedulers with analytical curves, composite losses, AMP, gradient clipping, frozen modules. |
 | 🧮 **Exact shapes (Tier 2)** | Builds the model on PyTorch's `meta` device with FakeTensors: exact parameters, per-layer shapes, FLOPs, activation memory, receptive field and a roofline for common GPUs — without allocating a single weight. |
 | ⚖️ **Weights (Tier 3)** | `.safetensors`, `.pt/.pth/.ckpt` (safe `weights_only` loading) and `.onnx`: NaN/Inf, dead units, outliers, spectral norm, effective rank, ESD α, checkpoint drift, and a **Remap Workbench** that writes `remap_state_dict()` for you. |
 | ⏱️ **Profiling (Tier 4)** | Per-layer forward/backward latency, peak memory, max batch search, activation checkpointing trade-off, gradient norms, bf16/fp16 drift, INT8/INT4/FP8 sensitivity, `torch.compile` graph breaks and ONNX export checks. |
 | 📄 **Paper Export Studio** | Macro/module/op views, zoom callouts, colour-blind-safe presets, tight-cropped **SVG / PDF / PNG** and a LaTeX `booktabs` table — from the dashboard or headless. |
 | ✏️ **Edit page** | Drop blocks onto any wire (attention, transformer, MLP/MoE, ResNet/MBConv/ConvNeXt, LSTM/GRU, GCN/GAT, …), edit parameters, delete and reorder. Every edit is verified on a shadow copy before your files change, written surgically, and revertible in one click. |
-| 🧱 **Start from scratch** | Build a new model block by block with live shapes and parameter counts, then save runnable **PyTorch**, **TensorFlow/Keras** or **JAX/Flax** code. PyTorch models open straight into the full analysis. |
+| 🧱 **Start from scratch** | Build a new model block by block with live shapes and parameter counts, then save runnable **PyTorch**, **TensorFlow/Keras** or **JAX/Flax** code. Saved models open straight into Inspect. |
 | 📦 **Report bundles** | Analyze on a GPU server, open the result anywhere: one small, deterministic, path-scrubbed `.archlens` file. |
 | 🔀 **PR architecture diffs** | `archlens ci-diff` reports module, hyperparameter, lint, parameter, memory and FLOP changes as a Markdown PR comment. |
 | 🌗 **Light / dark theme** | Follows your OS, or pick one; the choice is remembered. |
@@ -256,6 +259,29 @@ archlens inspect path/to/repo --json ir.json           # machine-readable graph 
 | `FORWARD_HOST_SYNC` | `.item()`, `.cpu()` or `.numpy()` inside `forward()` |
 | `FORWARD_PRINT` | `print()` of a tensor inside `forward()` |
 | `DATA_DEPENDENT_BRANCH` | `if`/`while` on tensor values inside `forward()` |
+| `KERAS_TRAINING_HARDCODED` | Keras Dropout/BatchNorm called with `training=True`, so it never switches to inference |
+| `FLAX_MODE_FLAG_MISSING` | Flax Dropout/BatchNorm without `deterministic` / `use_running_average` |
+
+### TensorFlow and JAX
+
+`archlens inspect` also reads **Keras** (subclassed `keras.Model`/`Layer`, `Sequential`, and
+Functional models built in a function such as `build_model()`) and **Flax** (linen `setup()` and
+`@nn.compact`, and `nnx`). TensorFlow and JAX don't need to be installed. You get:
+
+- the graph with click-to-source, using the same layer names as Keras and Flax;
+- parameter counts with each framework's own conventions (Keras counts BatchNorm moving statistics;
+  Flax counts the `params` collection);
+- the training recipe: `compile()`/`fit()`, Keras optimizers and LR schedules, optax optimizers,
+  schedules, `optax.chain` and gradient clipping;
+- the lints that apply to the framework (PyTorch-only checks such as `model.eval()` are skipped).
+
+Keras and Flax layers work out their input size on the first call (`Dense(64)` has no input width),
+so give ArchLens the input shape in `.archlens.toml`, batch first, channels last
+(`input_shapes = { x = [1, 32, 32, 3] }`). Models saved from the builder carry it already.
+Try `archlens inspect examples/keras_cnn` or `examples/flax_mlp`.
+
+Exact shapes (Tier 2) for TensorFlow and JAX are next. Weights, profiling and the Edit page are
+PyTorch-only for now; the dashboard greys them out for other frameworks.
 
 ### Weights and profiling (Tiers 3–4)
 
@@ -317,7 +343,7 @@ encoder, GPT-style decoder, LSTM, GCN). Then in the **Build** tab:
 
 Saving writes `model.py` (with a runnable smoke test), `archlens_model.json` (the design, to reopen
 and keep editing) and `requirements.txt` if the folder has none. Existing files are never
-overwritten unless you allow it. PyTorch designs open straight into Inspect/Edit; the full PyTorch
+overwritten unless you allow it. Saved designs open straight into Inspect (and Edit, for PyTorch); the full PyTorch
 block library (ResNet, MBConv, ConvNeXt, SE, MoE, GAT, …) is available there too.
 
 ### Report bundles
@@ -435,7 +461,7 @@ src/archlens/
   ir/             frozen IR schema, merge and diff
   bundle.py  ci_diff.py  server.py  cli.py
 frontend/         React + React Flow dashboard (built into src/archlens/web_dist)
-examples/         mini_dit (clean), buggy_cnn (one of every lint), demo report bundle
+examples/         mini_dit (clean), buggy_cnn (one of every lint), keras_cnn, flax_mlp, demo report bundle
 tests/            per-tier, editor, exporter, jobs, bundle, CLI and builder tests
 ```
 
