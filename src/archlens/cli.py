@@ -317,6 +317,9 @@ def view(
     port: Annotated[int, typer.Option("--port")] = 8765,
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
+    static: Annotated[Path | None, typer.Option(
+        "--static", help="Instead of serving, write a static website of the report to this folder "
+                         "(host it on GitHub Pages or any file server).")] = None,
 ) -> None:
     """Open a report bundle in the dashboard (read-only; needs neither the repo nor torch)."""
     import tempfile
@@ -335,6 +338,18 @@ def view(
         dev = (m.get("device") or {}).get("label")
         typer.echo(f"Report: {p.name}  tiers {'+'.join(map(str, m.get('tiers') or []))}"
                    + (f"  measured on {dev}" if dev else ""))
+        if static is not None:
+            from archlens.static_site import StaticExportError, export_static
+
+            try:
+                for note in export_static(state, static):
+                    typer.echo(f"note: {note}")
+            except StaticExportError as e:
+                typer.echo(f"error: {e}", err=True)
+                raise typer.Exit(2) from e
+            typer.echo(f"Static site written to {static} (open it through a web server, e.g. "
+                       f"`python -m http.server -d {static}`).")
+            return
         serve(state, host, port, open_browser=not no_browser)
 
 

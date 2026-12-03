@@ -1,3 +1,4 @@
+import { isStatic } from "./static";
 import { useEffect } from "react";
 import { useStore, type Tab } from "./store";
 import { Inspect } from "./views/Inspect";
@@ -25,7 +26,9 @@ export function App() {
 
   const fw = (ir?.model_meta?.framework as string | undefined) ?? "pytorch";
   const torchOnly = fw !== "pytorch";  // Edit page and Lab jobs are PyTorch-only for now
-  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true], ["edit", "Edit", !torchOnly], ["lab", "Lab", !torchOnly], ["build", "Build", true]];
+  const live = !isStatic(); // a static hosted report has no server: editing and building need the app
+  const tabs: [Tab, string, boolean][] = [["inspect", "Inspect", true], ["paper", "Paper Studio", true],
+    ["edit", "Edit", !torchOnly && live], ["lab", "Lab", !torchOnly], ...(live ? [["build", "Build", true] as [Tab, string, boolean]] : [])];
   useEffect(() => { if (torchOnly && (tab === "edit" || tab === "lab")) setTab("inspect"); }, [torchOnly, tab, setTab]);
   const jobToast = useJobs((s) => s.toast);
   const running = useJobs((s) => s.jobs.filter((j) => j.status === "running" || j.status === "queued").length);
@@ -53,7 +56,7 @@ export function App() {
         {meta && !meta.read_only && (
           <button className="btn" onClick={() => setOpenOpen(true)} title="Analyze another model file or repo">Open model…</button>
         )}
-        {meta && (
+        {meta && live && (
           <button className="btn" onClick={() => setNewOpen(true)}
             title={meta.read_only ? "Design a model block by block (saving is off in this read-only session)"
               : "Build a new architecture block by block (PyTorch, TensorFlow or JAX)"}>New model…</button>
@@ -61,7 +64,8 @@ export function App() {
         <nav className="tabs">
           {tabs.map(([id, label, enabled]) => (
             <button key={id} className={tab === id ? "active" : ""} disabled={!enabled} onClick={() => setTab(id)}
-              title={enabled ? undefined : `${label} is PyTorch-only for now (this is a ${FW_LABEL[fw] ?? fw} model)`}>{label}{id === "lab" && running ? <span className="dot-live" aria-label={`${running} job(s) running`} /> : null}</button>
+              title={enabled ? undefined : !live ? `${label} needs the app: pipx install archlens-ml`
+                : `${label} is PyTorch-only for now (this is a ${FW_LABEL[fw] ?? fw} model)`}>{label}{id === "lab" && running ? <span className="dot-live" aria-label={`${running} job(s) running`} /> : null}</button>
           ))}
         </nav>
         <span className="spacer" />
@@ -70,7 +74,9 @@ export function App() {
         {ir && <span className="badge accent">Tier {(ir.active_tiers as number[] ?? [1]).join("+")}</span>}
         {nErr > 0 && <span className="badge error">{nErr} error{nErr > 1 ? "s" : ""}</span>}
         {nWarn > 0 && <span className="badge warning">{nWarn} warning{nWarn > 1 ? "s" : ""}</span>}
-        {meta?.read_only && <span className="badge" title="Demo session: files are not modified">read-only</span>}
+        {meta?.read_only && live && <span className="badge" title="Demo session: files are not modified">read-only</span>}
+        {!live && <a className="badge accent" href="https://github.com/akshat-1/archlens-ml" target="_blank" rel="noreferrer"
+          title="A static copy of an ArchLens report. Install ArchLens to analyze your own models.">static demo · get ArchLens ↗</a>}
         {bundle ? (
           <span className="badge accent report-badge" title={[`Report bundle ${bundle.file}`, `ArchLens ${bundle.archlens_version}`,
             bundle.torch_version ? `torch ${bundle.torch_version}` : bundle.framework_version ?? "", bundle.weights_file ? `weights ${bundle.weights_file}` : ""]

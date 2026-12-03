@@ -2,29 +2,35 @@
 
 # ArchLens
 
-**See, check, measure and edit PyTorch architectures — locally, from your own code.**
+**Point it at a model's source code and see the exact architecture — without running anything.**
 
 [![CI](https://github.com/akshat-1/archlens-ml/actions/workflows/ci.yml/badge.svg)](https://github.com/akshat-1/archlens-ml/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-3776AB?logo=python&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
-![PyTorch](https://img.shields.io/badge/PyTorch-analysis%20%26%20codegen-EE4C2C?logo=pytorch&logoColor=white)
+![Frameworks](https://img.shields.io/badge/PyTorch%20%7C%20Keras%20%7C%20JAX-analysis-EE4C2C?logo=pytorch&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Features](#features) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Development](#development)
+[Features](#features) · [Accuracy](#accuracy) · [Installation](#installation) · [Usage](#usage) · [Development](#development)
 
-![The 4-tier report: measured latency heatmap with static, traced, weight and profiling data for the selected block](docs/img/latency-heatmap.png)
+![60-second tour: static graph and lints, DeepSeek-V3 counted from code, the 4-tier report, a verified visual edit](docs/media/demo.gif)
 
 </div>
 
-ArchLens reads a PyTorch repo and draws the model as an interactive graph — **without running
-your code** for the first tier. Add a Python environment with torch and it traces exact shapes on a
-zero-memory meta device, checks checkpoint weights, and profiles real latency and memory on your
-CPU or GPU. It exports paper-ready figures, edits the architecture back into your source
-(comment-preserving), builds new models block by block, packs everything into a shareable report,
-and comments architecture diffs on pull requests.
+ArchLens reads a model repo and draws its architecture as an interactive graph, with every layer's
+hyperparameters traced back to the line that sets them, its parameter count, and training-bug lints.
+It reads the code instead of running it: no weights, no GPU, no imports of your project. DeepSeek-V3's
+671,067,257,432 parameters are counted exactly from its inference code, and torchvision's ResNet, VGG,
+ViT and Swin match PyTorch to the parameter ([validation](docs/VALIDATION.md)).
 
-**TensorFlow / Keras and JAX / Flax** models get the static tier too: graph, parameter counts,
-training recipe and lints ([details](#tensorflow-and-jax)).
+When you want more, each step is optional:
+
+- **Exact shapes and FLOPs** for every layer, traced on a zero-memory meta device in your own torch,
+  TensorFlow or JAX environment.
+- **Checkpoint health and real profiling**: weight statistics, per-layer latency and memory on your CPU/GPU.
+- **Edits back into your source**, verified first and comment-preserving; **new models** block by block.
+- **Paper figures**, a shareable report bundle, and architecture diffs on pull requests.
+
+Works for PyTorch, TensorFlow / Keras and JAX / Flax ([details](#tensorflow-and-jax)). [Full video (2 min)](https://akshat-1.github.io/assets/archlens-demo.mp4) · [Sample report](https://akshat-1.github.io/archlens/)
 
 Everything runs on your machine. ArchLens itself never imports torch and never installs anything
 into your environments.
@@ -241,7 +247,7 @@ another file or repo next to the current one, and **New model…** to start from
 | `archlens demo` | Dashboard preloaded with the bundled examples (including the full 671B DeepSeek-V3) and a 4-tier report. |
 | `archlens inspect <repo \| file.py>` | Analyze and open the dashboard. `--json out.json` for headless output, `--tier 1/2/3/4/auto`, `--weights ckpt`, `--port`, `--no-browser`. |
 | `archlens analyze <repo> -o report.archlens` | Headless analysis (e.g. on a GPU server) into a portable report bundle. |
-| `archlens view report.archlens` | Open a bundle read-only; needs neither the repo nor torch. |
+| `archlens view report.archlens` | Open a bundle read-only; needs neither the repo nor torch. Add `--static site/` to write it as a static website. |
 | `archlens export <repo> -o fig.pdf` | Paper figure (`.svg`, `.pdf`, `.png`) or LaTeX table (`.tex`). |
 | `archlens ci-diff main..HEAD` | Architecture diff between two git refs as Markdown (and an SVG). |
 | `archlens init` | Onboarding: choose or create the torch environment. |
@@ -384,11 +390,16 @@ block library (ResNet, MBConv, ConvNeXt, SE, MoE, GAT, …) is available there t
 archlens analyze path/to/repo --tier 4 --weights runs/ckpt.pt -o report.archlens
 # anywhere else (no repo, no torch)
 archlens view report.archlens
+# or publish it: a static website for GitHub Pages or any file server
+archlens view report.archlens --static site/
 ```
 
 A bundle is a single small zip (the example is 29 KB) with the graph, every tier's results, the
 source files the graph links to, and the device and torch version it was measured with. Bundles
 are byte-for-byte reproducible and contain no absolute paths from the machine that made them.
+A static site shows the same dashboard read-only, with click-to-source, the roofline for every
+hardware preset, the Lab results and pre-rendered Paper Studio figures
+([live example](https://akshat-1.github.io/archlens/)).
 
 ### Architecture diffs on pull requests
 
