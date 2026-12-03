@@ -148,7 +148,7 @@ export function OpenModelDialog({ onClose }: { onClose: () => void }) {
               <select className="select" value={tier} onChange={(e) => setTier(e.target.value as typeof tier)}>
                 <option value="auto">auto (exact shapes if a torch env is configured)</option>
                 <option value="1">1: static only (no code is run)</option>
-                <option value="2">2: meta-device tracing</option>
+                <option value="2">2: exact shapes (no data)</option>
               </select>
             </label>
             {err && <div className="err om-err">{err}</div>}

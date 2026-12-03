@@ -66,6 +66,8 @@ addopts = "-q"
 markers = [
   "notorch: must pass in an environment with no torch installed",
   "torch: requires a torch-enabled worker interpreter",
+  "tf: requires a TensorFlow / Keras interpreter (ARCHLENS_TEST_TF_PYTHON)",
+  "jax: requires a JAX + Flax interpreter (ARCHLENS_TEST_JAX_PYTHON)",
   "packaging: builds and installs the wheel (needs uv and a built web_dist)",
 ]
 

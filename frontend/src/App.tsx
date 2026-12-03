@@ -73,7 +73,7 @@ export function App() {
         {meta?.read_only && <span className="badge" title="Demo session: files are not modified">read-only</span>}
         {bundle ? (
           <span className="badge accent report-badge" title={[`Report bundle ${bundle.file}`, `ArchLens ${bundle.archlens_version}`,
-            bundle.torch_version ? `torch ${bundle.torch_version}` : "", bundle.weights_file ? `weights ${bundle.weights_file}` : ""]
+            bundle.torch_version ? `torch ${bundle.torch_version}` : bundle.framework_version ?? "", bundle.weights_file ? `weights ${bundle.weights_file}` : ""]
             .filter(Boolean).join("\n")}>
             report{bundle.device ? ` · measured on ${bundle.device.label}` : ""}</span>
         ) : (

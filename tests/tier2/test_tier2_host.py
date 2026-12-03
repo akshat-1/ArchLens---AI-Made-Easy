@@ -18,9 +18,11 @@ from archlens.jobs import worker_launcher
 
 pytestmark = pytest.mark.notorch
 ALLOWED = set(sys.stdlib_module_names) | {"torch", "archlens", "safetensors", "onnx", "onnxruntime"}
+FRAMEWORK_ALLOWED = set(sys.stdlib_module_names) | {"archlens", "keras", "tensorflow", "jax", "flax"}
 
 
 def test_worker_runtime_is_stdlib_plus_torch_only():
+    """...or stdlib + Keras / JAX for the TF / Flax workers (which never import torch)."""
     bad = []
     for rel, path in worker_launcher._runtime_sources():
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -30,10 +32,12 @@ def test_worker_runtime_is_stdlib_plus_torch_only():
                 mods = [a.name for a in n.names]
             elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
                 mods = [n.module]
+            allowed = FRAMEWORK_ALLOWED if rel.startswith("analyzers/tier2_frameworks/") else ALLOWED
             for m in mods:
-                if m.split(".")[0] not in ALLOWED:
+                if m.split(".")[0] not in allowed:
                     bad.append(f"{rel}: {m}")
-                staged = ("archlens._wire", "archlens.analyzers.tier2_meta", "archlens.analyzers.tier3_weights",
+                staged = ("archlens._wire", "archlens.analyzers.tier2_meta", "archlens.analyzers.tier2_frameworks",
+                          "archlens.analyzers.tier3_weights",
                           "archlens.analyzers.tier4_profile", "archlens.version")
                 if m.startswith("archlens.") and not m.startswith(staged):
                     bad.append(f"{rel}: {m} (not staged)")
@@ -48,6 +52,7 @@ def test_stage_runtime_is_minimal_and_idempotent(tmp_path, monkeypatch):
     files = sorted(p.relative_to(a).as_posix() for p in a.rglob("*.py"))
     assert "archlens/_wire/protocol.py" in files
     assert "archlens/analyzers/tier2_meta/worker.py" in files
+    assert "archlens/analyzers/tier2_frameworks/keras_worker.py" in files
     assert not any("server" in f or "editor" in f or "tier1_ast" in f for f in files)
 
 

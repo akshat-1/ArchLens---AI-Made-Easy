@@ -33,6 +33,21 @@ def configure_static_only() -> Path:
     return write_global_config({"environment": {"mode": "static_only", "python_path": ""}})
 
 
+def configure_framework_link(python: str, framework: str) -> tuple[Path, ProbeResult]:
+    """Worker interpreter for TensorFlow (``tf``) or JAX (``jax``) models."""
+    fw = {"tf": "tensorflow", "tensorflow": "tensorflow", "keras": "tensorflow", "jax": "jax", "flax": "jax"}.get(framework)
+    if fw is None:
+        raise typer.BadParameter(f"unknown framework {framework!r}: use tf or jax")
+    probe = probe_interpreter(python)
+    if not probe.ok:
+        raise typer.BadParameter(f"Interpreter {python!r} failed the probe: {probe.error}")
+    if not probe.has(fw):
+        need = "keras (or tensorflow)" if fw == "tensorflow" else "jax and flax"
+        raise typer.BadParameter(f"{python} has no {need} installed.")
+    key = "python_path_tf" if fw == "tensorflow" else "python_path_jax"
+    return write_global_config({"environment": {key: probe.python}}), probe
+
+
 def configure_link(python: str, *, require_torch: bool = True) -> tuple[Path, ProbeResult]:
     probe = probe_interpreter(python)
     if not probe.ok:

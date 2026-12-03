@@ -16,6 +16,7 @@ from archlens.ir.schema import ArchIR, Diagnostic, Edge, Node, Tier2Metrics
 from archlens.ir.worker_schema import CallRecord, ModuleRecord, Tier2Payload
 
 STRUCTURAL = ("module", "container")
+BUILTIN_REFS = ("torch.", "keras.", "tensorflow.", "tf_keras.", "flax.")  # framework layers: internals stay hidden
 
 
 Runs = dict[str, list[tuple[int, int]]]
@@ -157,7 +158,7 @@ def merge_tier2(ir: ArchIR, p: Tier2Payload) -> ArchIR:
         if inst != 0 or copy or added >= 500:
             continue
         parent = next((n for n in nodes if n.id == pid), None)
-        if parent is not None and (parent.op_type == "External" or (parent.class_ref or "").startswith("torch.")):
+        if parent is not None and (parent.op_type == "External" or (parent.class_ref or "").startswith(BUILTIN_REFS)):
             continue  # internals of built-in / third-party layers (MultiheadAttention.out_proj, timm Mlp.fc1)
         nid = f"{pid}.{leaf}" if pid else leaf
         if nid in known:

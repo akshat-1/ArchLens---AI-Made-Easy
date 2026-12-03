@@ -29,6 +29,8 @@ class _Section(BaseModel):
 class EnvironmentCfg(_Section):
     mode: Literal["static_only", "auto", "strict"] = "auto"
     python_path: str = ""
+    python_path_tf: str = ""  # Tier 2 for TensorFlow / Keras models (else python_path, if it has keras)
+    python_path_jax: str = ""  # Tier 2 for JAX / Flax models (else python_path, if it has flax)
     auto_detect_repo_venv: bool = True
 
 

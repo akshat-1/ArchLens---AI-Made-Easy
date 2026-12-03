@@ -26,7 +26,7 @@ from archlens.analyzers.tier1_ast.values import (
     to_json,
 )
 from archlens.config import Settings
-from archlens.ir.worker_schema import Tier2Payload, WorkerResponse
+from archlens.ir.worker_schema import ModuleRecord, Tier2Payload, WorkerResponse
 from archlens.jobs.cache import ResultCache, cache_key, env_fingerprint
 from archlens.jobs.worker_launcher import WorkerLaunchError, run_worker, runtime_digest
 
@@ -130,10 +130,92 @@ def _int_hint(env: dict[str, Any], keys: tuple[str, ...]) -> int | None:
     return None
 
 
+WORKER_FOR = {"torch": "tier2", "keras": "tier2_keras", "flax": "tier2_flax", "nnx": "tier2_flax"}
+FRAMEWORK_MODULES = {"torch": ("torch",), "keras": ("keras", "tensorflow"), "flax": ("jax", "flax"),
+                     "nnx": ("jax", "flax")}
+
+
+def _builder_request(t1: Tier1Result, settings: Settings, repo_root: Path) -> dict[str, Any]:
+    """Keras Functional / Sequential model built by a function or at module level."""
+    b = t1.builder
+    meta = t1.ir.model_meta
+    assert b is not None and meta is not None
+    return {
+        "repo_root": str(repo_root),
+        "framework": "keras",
+        "entry": {"module": b.mod.dotted, "class": b.name, "file": meta.file_path,  # type: ignore[attr-defined]
+                  "kind": "function" if b.fdef is not None else "module"},
+        "init_args": [],
+        "init_kwargs": dict(settings.model.init_kwargs),
+        "unresolved_init_args": [],
+        "input_shapes": {**_builder_shapes(repo_root), **settings.model.input_shapes},
+        "input_dtypes": dict(settings.model.input_dtypes),
+        "sweep_sizes": [],
+        "input_hints": {"consumers": _consumers(t1), "first": _first_layers(t1), "spatial": None, "seq": None},
+        "host_notes": [],
+        "default_dtype": None,
+    }
+
+
+def _builder_shapes(repo_root: Path) -> dict[str, list[int]]:
+    """Input shapes recorded by the Builder (batch dim added), for Keras / Flax models."""
+    import json
+
+    from archlens.analyzers.tier1_ast.analyze import builder_inputs
+
+    out = {k: [2, *v] for k, v in builder_inputs(repo_root).items()}
+    try:
+        spec = json.loads((repo_root / "archlens_model.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    if isinstance(spec, dict) and (spec.get("input") or {}).get("kind") == "nodes" and "x" in out:
+        n = out["x"][1]
+        out["adj"] = [2, n, n]  # graph designs: node features + a dense adjacency matrix
+    return out
+
+
+def _builder_dtypes(repo_root: Path) -> dict[str, str]:
+    import json
+
+    try:
+        spec = json.loads((repo_root / "archlens_model.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {"x": "int32"} if isinstance(spec, dict) and (spec.get("input") or {}).get("kind") == "tokens" else {}
+
+
+_WIDTH_KEYS = ("in_features", "in_channels", "num_features", "embed_dim", "input_size", "din", "in_dim")
+
+
+def _first_layers(t1: Tier1Result) -> dict[str, dict[str, Any]]:
+    """input name -> what the first layer it reaches expects (op type, input width, conv rank)."""
+    if t1.root is None:
+        return {}
+    by_id = {i.id: i for i in t1.root.walk()}
+    out: dict[str, dict[str, Any]] = {}
+    for name, nid in _consumers(t1).items():
+        inst = by_id.get(nid)
+        while inst is not None and inst.layer is None and inst.children:
+            inst = next(iter(inst.children.values()))  # a block: its first layer
+        if inst is None:
+            continue
+        width = inst.in_width
+        for k in _WIDTH_KEYS:
+            v = inst.params.get(k)
+            if width is None and v is not None and v.known and isinstance(v.value, int):
+                width = v.value
+        op = inst.layer.op_type if inst.layer is not None else inst.op_type
+        rank = 1 if "1D" in inst.label or "1d" in inst.label else 3 if "3D" in inst.label or "3d" in inst.label else 2
+        out[name] = {"op_type": op, "in_width": width, "rank": rank, "label": inst.label}
+    return out
+
+
 def build_request(t1: Tier1Result, settings: Settings, repo_root: Path) -> dict[str, Any]:
     meta = t1.ir.model_meta
     if meta is None:
-        raise Tier2Unavailable("no nn.Module entry class was found")
+        raise Tier2Unavailable("no model entry was found")
+    if t1.builder is not None:
+        return _builder_request(t1, settings, repo_root)
     mod = t1.index.by_rel.get(meta.file_path)
     ci = mod.classes.get(meta.class_name) if mod else None
     if ci is None:
@@ -185,6 +267,22 @@ def build_request(t1: Tier1Result, settings: Settings, repo_root: Path) -> dict[
         "spatial": _int_hint(env, SPATIAL_KEYS),
         "seq": _int_hint(env, SEQ_KEYS),
     }
+    if t1.framework != "torch":
+        hints["first"] = _first_layers(t1)
+        return {
+            "repo_root": str(repo_root),
+            "framework": t1.framework,
+            "entry": {"module": mod.dotted, "class": ci.name, "file": meta.file_path, "kind": "class"},
+            "init_args": init_args,
+            "init_kwargs": init_kwargs,
+            "unresolved_init_args": skipped,
+            "input_shapes": {**_builder_shapes(repo_root), **settings.model.input_shapes},
+            "input_dtypes": {**_builder_dtypes(repo_root), **settings.model.input_dtypes},
+            "sweep_sizes": [],
+            "input_hints": hints,
+            "host_notes": notes,
+            "default_dtype": None,
+        }
     return {
         "repo_root": str(repo_root),
         "entry": {"module": mod.dotted, "class": ci.name, "file": meta.file_path},
@@ -272,6 +370,13 @@ def failure_banner(resp: WorkerResponse, python: str, request: dict[str, Any] | 
     err = resp.error
     if err is None:
         return "Tier 2 tracing failed for an unknown reason. Showing the Tier 1 static graph."
+    fw = (request or {}).get("framework", "torch")
+    if fw != "torch" and err.missing_module in FRAMEWORK_MODULES.get(fw, ()):
+        need = "TensorFlow / Keras" if fw == "keras" else "JAX and Flax"
+        flag = "tf" if fw == "keras" else "jax"
+        return (f"Tier 2 needs {need}, but `{python}` has no `{err.missing_module}` installed. Showing the "
+                f"Tier 1 static graph. Point ArchLens at an environment that has it with "
+                f"`archlens config --venv /path/to/python --framework {flag}`.")
     if err.missing_module == "torch":
         return (f"Tier 2 needs PyTorch, but `{python}` has no `torch` installed. Showing the Tier 1 "
                 "static graph. Point ArchLens at a torch environment with "
@@ -333,17 +438,76 @@ def run_tier2(
     hit = cache.get(key)
     if hit is not None:
         resp = WorkerResponse.model_validate(hit)
-        return Tier2Outcome(Tier2Payload.model_validate(resp.payload), resp, None, True, request)
+        return Tier2Outcome(_postprocess(Tier2Payload.model_validate(resp.payload), request, t1), resp, None, True,
+                            request)
     try:
-        run = run_worker(python, "tier2", request, repo_root, timeout=timeout, on_progress=on_progress)
+        run = run_worker(python, WORKER_FOR.get(request.get("framework", "torch"), "tier2"), request, repo_root,
+                         timeout=timeout, on_progress=on_progress)
     except WorkerLaunchError as e:
         return Tier2Outcome(None, None, f"Tier 2 unavailable: {e}. Showing the Tier 1 static graph.")
     resp = run.response
     if resp.status == "error" or not resp.payload:
         return Tier2Outcome(None, resp, failure_banner(resp, python, request), False, request)
     try:
-        payload = Tier2Payload.model_validate(resp.payload)
+        payload = _postprocess(Tier2Payload.model_validate(resp.payload), request, t1)
     except ValueError as e:
         return Tier2Outcome(None, resp, f"Tier 2 returned an invalid payload ({e}). Showing Tier 1.")
     cache.put(key, resp.model_dump(mode="json", by_alias=True))
     return Tier2Outcome(payload, resp, None, False, request)
+
+
+def _postprocess(payload: Tier2Payload, request: dict[str, Any], t1: Tier1Result) -> Tier2Payload:
+    """Map Keras / Flax module paths onto Tier 1 ids (the cached response stays the raw worker output)."""
+    fw = request.get("framework", "torch")
+    if fw == "torch":
+        return payload
+    mods = {k: v.model_dump(by_alias=True) for k, v in payload.modules.items()}
+    if fw in ("flax", "nnx"):
+        mods = align_flax_paths(mods, {n.id for n in t1.ir.nodes})
+    mods = fill_framework_gaps(mods, t1.ir)
+    return payload.model_copy(update={"modules": {k: ModuleRecord.model_validate(v) for k, v in mods.items()}})
+
+
+def align_flax_paths(modules: dict[str, Any], ids: set[str]) -> dict[str, Any]:
+    """Flax names list items ``layers_0`` (setup lists) where Tier 1 says ``layers.0``."""
+    import re
+
+    out: dict[str, Any] = {}
+    for path, rec in modules.items():
+        new = path
+        if path and path not in ids:
+            segs = path.split(".")
+            fixed: list[str] = []
+            for seg in segs:
+                m = re.fullmatch(r"(.+)_(\d+)", seg)
+                cand = ".".join([*fixed, seg])
+                if m and not any(i == cand or i.startswith(cand + ".") for i in ids):
+                    alt = ".".join([*fixed, m.group(1), m.group(2)])
+                    if any(i == alt or i.startswith(alt + ".") or i == ".".join([*fixed, m.group(1), "0"]) for i in ids):
+                        fixed += [m.group(1), m.group(2)]
+                        continue
+                fixed.append(seg)
+            new = ".".join(fixed)
+        out.setdefault(new, rec)
+    return out
+
+
+def fill_framework_gaps(modules: dict[str, Any], ir: Any) -> dict[str, Any]:
+    """Keras / Flax have no module object for a list of layers, and never build a layer that is
+    never called. Tier 1 shows both: give them records so they don't read as missing."""
+    out = dict(modules)
+    for n in sorted(ir.nodes, key=lambda n: -n.id.count(".")):
+        if n.id in out or n.kind not in ("container", "module"):
+            continue
+        pre = n.id + "."
+        kids = [rec for p, rec in out.items() if p.startswith(pre) and "." not in p[len(pre):]]
+        if n.kind == "container" and kids:
+            params = sum(int(k.get("params", 0)) for k in kids)
+            out[n.id] = {"type": n.label or "list", "class_ref": "builtins.list", "params": params,
+                         "trainable": sum(int(k.get("trainable", 0)) for k in kids), "leaf": False,
+                         "calls": [], "n_calls": 0}
+        elif n.kind == "module" and n.static_param_count == 0 and not kids:
+            out[n.id] = {"type": n.label, "class_ref": n.class_ref or n.label, "params": 0, "trainable": 0,
+                         "leaf": True, "calls": [], "n_calls": 0}  # declared, never called: no weights
+    return out
+

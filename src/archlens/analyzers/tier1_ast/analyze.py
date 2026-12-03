@@ -36,6 +36,8 @@ class Tier1Result:
     index: RepoIndex
     facts: dict[str, ScriptFacts]
     root: Inst | None
+    builder: Builder | None = None  # Keras Functional / Sequential built by a function or at module level
+    framework: str = "torch"  # profile name of the entry: torch | keras | flax | nnx
 
 
 def _instantiated_children(index: RepoIndex) -> set[str]:
@@ -397,4 +399,5 @@ def analyze_tier1(root: Path, entry: str | None = None, input_shapes: dict[str, 
         repo_hash=repo_hash(root), active_tiers=[1], model_meta=model_meta, nodes=nodes, edges=edges,
         training_recipe=recipe, diagnostics=sink.build(), repo_modules=repo_modules,
     )
-    return Tier1Result(ir, index, facts, tree)
+    fw = entry_ci.framework if entry_ci is not None else "keras" if builder is not None else "torch"
+    return Tier1Result(ir, index, facts, tree, builder, fw)

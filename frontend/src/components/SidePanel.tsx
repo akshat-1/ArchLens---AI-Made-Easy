@@ -93,7 +93,7 @@ const bytes = (b?: number | null) => b == null ? "—" : b >= 1 << 30 ? `${(b / 
 function Tier2Box({ m }: { m: Record<string, unknown> }) {
   return (
     <div className="section">
-      <h3>Tier 2 (meta-device trace)</h3>
+      <h3>Tier 2 (exact shapes)</h3>
       <div className="kv">
         <span className="k">params</span><span className="v">{human(m.param_count as number)}{m.trainable === false ? " (frozen)" : ""}</span>
         <span className="k">FLOPs</span><span className="v">{human(m.flops as number)}</span>
@@ -161,7 +161,7 @@ function RooflineTab({ ir }: { ir: ArchIR }) {
     if (!project) return;
     api.roofline(project, hw, batch).then((x) => { setR(x); setErr(null); }).catch((e) => setErr(String(e)));
   }, [project, hw, batch, ir]);
-  if (err) return <div className="empty">{err.includes("Tier 2") ? "The roofline needs Tier 2 (meta-device tracing). Configure a torch environment with `archlens config --venv …`." : err}</div>;
+  if (err) return <div className="empty">{err.includes("Tier 2") ? "The roofline needs Tier 2 (exact shapes). Point ArchLens at a Python environment with your framework: `archlens config --venv …` (add `--framework tf` or `--framework jax` for TensorFlow / JAX models)." : err}</div>;
   if (!r) return <div className="empty">Loading…</div>;
   const top = [...r.blocks].sort((a, b) => b.est_us - a.est_us).slice(0, 14);
   const saved = r.checkpointing.filter((c) => ckpt.has(c.id)).reduce((a, c) => a + c.saved_bytes, 0);

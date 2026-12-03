@@ -65,15 +65,22 @@ def init(
 @app.command()
 def config(
     venv: Annotated[str | None, typer.Option("--venv", help="Set the worker interpreter.")] = None,
+    framework: Annotated[str | None, typer.Option("--framework",
+                         help="With --venv: the interpreter for tf (TensorFlow/Keras) or jax (JAX/Flax) models.")] = None,
     static_only: Annotated[bool, typer.Option("--static-only", help="Disable Tiers 2-4.")] = False,
     show: Annotated[bool, typer.Option("--show", help="Print the merged configuration.")] = False,
     repo: Annotated[Path | None, typer.Option("--repo", help="Repo for .archlens.toml merge.")] = None,
 ) -> None:
     """View or update the global configuration."""
     from archlens.config import global_config_path, load_settings
-    from archlens.init_wizard import configure_link, configure_static_only
+    from archlens.init_wizard import configure_framework_link, configure_link, configure_static_only
 
-    if venv:
+    if venv and framework:
+        path, probe = configure_framework_link(venv, framework)
+        ver = (f"keras {probe.keras or probe.tensorflow}" if framework in ("tf", "tensorflow", "keras")
+               else f"jax {probe.jax}, flax {probe.flax}")
+        typer.echo(f"{framework} worker interpreter set: {probe.python} ({ver}) -> {path}")
+    elif venv:
         path, probe = configure_link(venv)
         typer.echo(f"Worker interpreter set: {probe.python} (torch {probe.torch}, {probe.best_device}) -> {path}")
     elif static_only:

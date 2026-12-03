@@ -74,7 +74,9 @@ class SweepEntry(_Loose):
 
 class Tier2Payload(_Loose):
     worker_version: str
-    torch_version: str
+    torch_version: str = ""  # PyTorch worker; the TF / JAX workers fill framework_version instead
+    framework: Literal["pytorch", "tensorflow", "jax"] = "pytorch"
+    framework_version: str = ""
     construction: Construction
     modules: dict[str, ModuleRecord]
     total_params: int

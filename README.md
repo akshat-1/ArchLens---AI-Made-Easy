@@ -51,7 +51,7 @@ ArchLens works in four tiers. Each is optional and each adds detail:
 | Tier | Needs | Gives you |
 |---|---|---|
 | **1 · static** | nothing (no torch, no code is run) | graph, hyperparameter provenance, training recipe, ML lints |
-| **2 · meta trace** | a Python with torch, **zero memory** | exact shapes, parameters, FLOPs, roofline |
+| **2 · exact shapes** | a Python with torch, Keras or JAX + Flax, **no data** | exact shapes, parameters, FLOPs, roofline |
 | **3 · weights** | a checkpoint | NaN/dead units, spectral health, drift, key remapping |
 | **4 · hardware** | a CPU or GPU | latency, memory, max batch, gradients, quantization, compile/ONNX |
 
@@ -280,8 +280,25 @@ so give ArchLens the input shape in `.archlens.toml`, batch first, channels last
 (`input_shapes = { x = [1, 32, 32, 3] }`). Models saved from the builder carry it already.
 Try `archlens inspect examples/keras_cnn` or `examples/flax_mlp`.
 
-Exact shapes (Tier 2) for TensorFlow and JAX are next. Weights, profiling and the Edit page are
-PyTorch-only for now; the dashboard greys them out for other frameworks.
+**Exact shapes (Tier 2).** Point ArchLens at a Python that has the framework:
+
+```bash
+archlens config --venv /path/to/tf-env/bin/python --framework tf     # keras or tensorflow installed
+archlens config --venv /path/to/jax-env/bin/python --framework jax   # jax and flax installed
+```
+
+(A repo's own `.venv` is used automatically when it has the framework.) You then get every layer's
+input/output shapes, exact parameter counts and FLOPs, the same as for PyTorch:
+
+- **JAX / Flax** runs abstractly (`jax.eval_shape`): no array is allocated, no data is computed.
+  The model's FLOPs come from XLA's cost analysis.
+- **Keras** is called on symbolic `keras.Input` tensors, so no data is computed either, but Keras
+  creates the weights on that call, in CPU memory (the GPU is not used).
+- Per-layer FLOPs count each layer's own weights math (dense, convolution, attention). Custom tensor
+  ops inside a Keras layer are not counted, and XLA counts a `scan` loop (Flax RNNs) once.
+
+Weights, profiling and the Edit page are PyTorch-only for now; the dashboard greys them out for other
+frameworks.
 
 ### Weights and profiling (Tiers 3–4)
 
@@ -412,7 +429,7 @@ ArchLens also works these out on its own and reports what it did in the **Issues
 |---|---|
 | Browser says *"The dashboard bundle (`web_dist/`) was not found"* | The package was installed without building the frontend. From the repo: `npm --prefix frontend ci && npm --prefix frontend run build`, then reinstall (`uv tool install --reinstall .`). |
 | `archlens: command not found` | `uv tool update-shell` or `pipx ensurepath`, then open a new terminal. |
-| Banner *"Tier 2 unavailable"* | No torch interpreter is configured or it can't import your repo; the banner names the missing package. Set one with `archlens config --venv …`. Tier 1 results are still shown. |
+| Banner *"Tier 2 unavailable"* | No interpreter with the model's framework is configured, or it can't import your repo; the banner names the missing package. Set one with `archlens config --venv …` (add `--framework tf` or `--framework jax` for TensorFlow / JAX models). Tier 1 results are still shown. |
 | Shapes missing for a model with unusual inputs | Add `input_shapes` / `init_kwargs` to `.archlens.toml` (see [Configuration](#configuration)). |
 | Port 8765 already in use | `archlens inspect <repo> --port 8790`. |
 

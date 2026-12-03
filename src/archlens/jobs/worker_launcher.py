@@ -29,12 +29,15 @@ from archlens.jobs.cache import finite
 from archlens.version import __version__
 
 PKG = Path(str(files("archlens")))
-# Packages (relative to archlens/) that make up the worker runtime. Stdlib + torch only.
-RUNTIME_PACKAGES = ("_wire", "analyzers/tier2_meta", "analyzers/tier3_weights", "analyzers/tier4_profile")
+# Packages (relative to archlens/) that make up the worker runtime. Stdlib + the framework only.
+RUNTIME_PACKAGES = ("_wire", "analyzers/tier2_meta", "analyzers/tier2_frameworks", "analyzers/tier3_weights",
+                    "analyzers/tier4_profile")
 RUNTIME_FILES = ("__init__.py", "version.py", "analyzers/__init__.py")
 OFFLINE_VARS = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE")
 WORKERS = {
     "tier2": "archlens.analyzers.tier2_meta.worker",
+    "tier2_keras": "archlens.analyzers.tier2_frameworks.keras_worker",
+    "tier2_flax": "archlens.analyzers.tier2_frameworks.flax_worker",
     "tier3": "archlens.analyzers.tier3_weights.worker",
     "tier4": "archlens.analyzers.tier4_profile.worker",
 }

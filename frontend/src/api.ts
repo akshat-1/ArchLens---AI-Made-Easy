@@ -2,7 +2,7 @@ import type { ArchIR } from "./types/generated";
 import type { VerificationReport } from "./types/ir";
 
 export interface BundleInfo {
-  file: string; repo: string; archlens_version: string; tiers: number[]; torch_version?: string | null;
+  file: string; repo: string; archlens_version: string; tiers: number[]; torch_version?: string | null; framework_version?: string | null;
   device?: { label: string; name: string } | null; weights_file?: string | null; model?: { class: string; total_params: number | null } | null;
 }
 export interface ProjectRef { id: string; name: string; tier?: number | null; root?: string | null; entry?: string | null; bundle?: BundleInfo | null }

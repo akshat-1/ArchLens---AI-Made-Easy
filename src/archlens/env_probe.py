@@ -18,6 +18,14 @@ out = {"python": sys.version.split()[0], "executable": sys.executable,
        "mps": False, "device_count": 0, "safetensors": False, "onnx": False, "onnxruntime": False}
 for m in ("safetensors", "onnx", "onnxruntime"):
     out[m] = u.find_spec(m) is not None
+for m in ("tensorflow", "keras", "jax", "flax"):  # versions only: importing TF/JAX takes seconds
+    out[m] = None
+    if u.find_spec(m) is not None:
+        try:
+            import importlib.metadata as md
+            out[m] = md.version(m)
+        except Exception:
+            out[m] = "?"
 if u.find_spec("torch") is not None:
     try:
         import torch
@@ -56,8 +64,20 @@ class ProbeResult:
     safetensors: bool = False
     onnx: bool = False
     onnxruntime: bool = False
+    tensorflow: str | None = None
+    keras: str | None = None
+    jax: str | None = None
+    flax: str | None = None
     error: str | None = None
     extra: dict = field(default_factory=dict)
+
+    def has(self, framework: str) -> bool:
+        """Can this interpreter run the Tier 2 worker for ``framework`` (pytorch | tensorflow | jax)?"""
+        if framework == "tensorflow":
+            return bool(self.keras or self.tensorflow)
+        if framework == "jax":
+            return bool(self.jax and self.flax)
+        return bool(self.torch)
 
     @property
     def best_device(self) -> str:
@@ -160,6 +180,10 @@ def probe_interpreter(python: str, timeout: float = 20.0) -> ProbeResult:
         safetensors=bool(data.get("safetensors")),
         onnx=bool(data.get("onnx")),
         onnxruntime=bool(data.get("onnxruntime")),
+        tensorflow=data.get("tensorflow"),
+        keras=data.get("keras"),
+        jax=data.get("jax"),
+        flax=data.get("flax"),
         error=data.get("torch_error"),
     )
 

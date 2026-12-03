@@ -107,7 +107,8 @@ def build_manifest(ir: ArchIR, results: dict[str, Any], repo_name: str, entries:
                   "total_flops": mm.total_flops} if mm else None,
         "tiers": list(ir.active_tiers),
         "device": prof.get("device"), "torch_version": prof.get("torch_version")
-        or (results.get("tier2") or {}).get("torch_version"),
+        or (results.get("tier2") or {}).get("torch_version") or None,
+        "framework_version": (results.get("tier2") or {}).get("framework_version") or None,
         "weights_file": Path(weights["path"]).name if weights.get("path") else None,
         "entries": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(entries.items())},
         **(extra or {}),

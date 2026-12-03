@@ -35,32 +35,44 @@ def _repo_venv_python(repo: Path) -> str | None:
     return None
 
 
-_PROBED: dict[str, bool] = {}
+_PROBED: dict[tuple[str, str], bool] = {}
+FRAMEWORK_LABEL = {"pytorch": "torch", "tensorflow": "TensorFlow / Keras", "jax": "JAX + Flax"}
+FRAMEWORK_FLAG = {"tensorflow": "tf", "jax": "jax"}
 
 
-def _has_torch(python: str) -> bool:
-    if python not in _PROBED:
+def _has(python: str, framework: str = "pytorch") -> bool:
+    if (python, framework) not in _PROBED:
         from archlens.env_probe import probe_interpreter
 
         r = probe_interpreter(python, timeout=10.0)
-        _PROBED[python] = bool(r.ok and r.torch)
-    return _PROBED[python]
+        _PROBED[(python, framework)] = bool(r.ok and r.has(framework))
+    return _PROBED[(python, framework)]
 
 
-def worker_python(settings: Settings, repo: Path | None = None) -> str | None:
+def _has_torch(python: str) -> bool:
+    return _has(python, "pytorch")
+
+
+def worker_python(settings: Settings, repo: Path | None = None, framework: str = "pytorch") -> str | None:
+    """Interpreter for the model's framework: the repo's own venv, the per-framework path, then python_path."""
     env = settings.environment
     if env.mode == "static_only":
         return None
     if repo is not None and env.auto_detect_repo_venv:
         cand = _repo_venv_python(repo)
-        if cand and _has_torch(cand):
+        if cand and _has(cand, framework):
             return cand
+    specific = {"tensorflow": env.python_path_tf, "jax": env.python_path_jax}.get(framework)
+    if specific and Path(specific).exists():
+        return specific
     if env.python_path and Path(env.python_path).exists():
-        return env.python_path
+        if framework == "pytorch" or _has(env.python_path, framework):
+            return env.python_path
     return None
 
 
-def resolve_tier(requested: TierRequest, settings: Settings, python: str | None = None) -> tuple[int, list[str]]:
+def resolve_tier(requested: TierRequest, settings: Settings, python: str | None = None,
+                 framework: str = "pytorch") -> tuple[int, list[str]]:
     banners: list[str] = []
     if requested == "auto":
         return (2 if python else 1), banners
@@ -68,6 +80,13 @@ def resolve_tier(requested: TierRequest, settings: Settings, python: str | None 
     if want <= 1:
         return 1, banners
     if python is None:
+        if framework != "pytorch":
+            flag = FRAMEWORK_FLAG[framework]
+            banners.append(
+                f"Tier {want} requested but no Python environment with {FRAMEWORK_LABEL[framework]} is "
+                f"configured. Showing Tier 1. Run `archlens config --venv /path/to/python --framework {flag}`."
+            )
+            return 1, banners
         banners.append(
             f"Tier {want} requested but no Python environment with torch is configured "
             "(static-only mode). Showing Tier 1. Run `archlens config --venv /path/to/python`."
@@ -96,12 +115,13 @@ def inspect_repo(
     on_progress: Callable[[float, str], None] | None = None,
 ) -> InspectResult:
     repo = Path(repo).resolve()
-    python = worker_python(settings, repo)
-    effective, notes = resolve_tier(tier, settings, python)
-    fail_sev = "error" if settings.environment.mode == "strict" else "warning"
-    banners: list[tuple[str, str, str]] = [("TIER_UNAVAILABLE", "info", n) for n in notes]
     t1 = analyze_tier1(repo, entry or settings.model.entry, settings.model.input_shapes)
     ir = t1.ir
+    framework = ir.model_meta.framework if ir.model_meta is not None else "pytorch"
+    python = worker_python(settings, repo, framework)
+    effective, notes = resolve_tier(tier, settings, python, framework)
+    fail_sev = "error" if settings.environment.mode == "strict" else "warning"
+    banners: list[tuple[str, str, str]] = [("TIER_UNAVAILABLE", "info", n) for n in notes]
     cached = False
     tier2_payload = None
     if effective >= 2 and python:
