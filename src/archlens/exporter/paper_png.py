@@ -1,4 +1,4 @@
-"""PNG export at 300/600 DPI via resvg (optional extra: `pip install archlens[png]`)."""
+"""PNG export at 300/600 DPI via resvg (optional extra: `pip install archlens-ml[png]`)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ def render_png(svg: str, sc: Scene, dpi: int = 300) -> bytes:
         import resvg_py
     except ImportError as e:  # pragma: no cover - depends on optional extra
         raise PngUnavailable(
-            "PNG export needs the optional renderer: pip install 'archlens[png]' "
+            "PNG export needs the optional renderer: pip install 'archlens-ml[png]' "
             "(or export SVG/PDF; the dashboard can also rasterize in the browser)."
         ) from e
     # Scene units are points (1/72 in).

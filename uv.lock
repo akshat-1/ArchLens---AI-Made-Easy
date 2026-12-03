@@ -58,7 +58,7 @@ wheels = [
 ]
 
 [[package]]
-name = "archlens"
+name = "archlens-ml"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi", version = "0.162.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },

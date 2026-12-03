@@ -27,7 +27,7 @@ def _free_port() -> int:
 def test_wheel_installs_and_demo_serves_dashboard(tmp_path):
     dist = tmp_path / "dist"
     subprocess.run(["uv", "build", "--wheel", "-q", "-o", str(dist)], cwd=ROOT, check=True)
-    wheel = next(dist.glob("archlens-*.whl"))
+    wheel = next(dist.glob("archlens_ml-*.whl"))
     import zipfile
 
     names = zipfile.ZipFile(wheel).namelist()

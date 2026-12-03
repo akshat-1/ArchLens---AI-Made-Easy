@@ -4,7 +4,7 @@
 
 **See, check, measure and edit PyTorch architectures — locally, from your own code.**
 
-[![CI](https://github.com/akshat-1/ArchLens-AI-Made-Easy/actions/workflows/ci.yml/badge.svg)](https://github.com/akshat-1/ArchLens-AI-Made-Easy/actions/workflows/ci.yml)
+[![CI](https://github.com/akshat-1/archlens-ml/actions/workflows/ci.yml/badge.svg)](https://github.com/akshat-1/archlens-ml/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-3776AB?logo=python&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
 ![PyTorch](https://img.shields.io/badge/PyTorch-analysis%20%26%20codegen-EE4C2C?logo=pytorch&logoColor=white)
@@ -101,8 +101,9 @@ ArchLens works in four tiers. Each is optional and each adds detail:
 | **Node.js 20+** | installing from source only | builds the dashboard once; not needed after installation or for PyPI installs. |
 | A Python **with torch** | Tiers 2–4 (optional) | any existing venv/conda env; ArchLens only runs a small stdlib worker in it. |
 
-> **PyPI:** releases are published as `archlens`. Once a release is out, the whole installation is
-> `pipx install archlens` (or `uv tool install archlens`) on every OS and no Node.js is needed.
+> **PyPI:** releases are published as **`archlens-ml`** (the name `archlens` belongs to an unrelated
+> project). Once a release is out, the whole installation is `pipx install archlens-ml` (or
+> `uv tool install archlens-ml`) on every OS, no Node.js needed; the command is still `archlens`.
 > Until then, install from source as below.
 
 The recommended way to install a CLI tool is into its own isolated environment with
@@ -117,8 +118,8 @@ sudo apt install git nodejs npm          # Node 20+; if your distro's is older, 
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # 2. get the code and build the dashboard
-git clone https://github.com/akshat-1/ArchLens-AI-Made-Easy.git
-cd ArchLens-AI-Made-Easy
+git clone https://github.com/akshat-1/archlens-ml.git
+cd archlens-ml
 npm --prefix frontend ci && npm --prefix frontend run build
 
 # 3. install the `archlens` command
@@ -135,8 +136,8 @@ archlens demo
 brew install git node uv
 
 # 2. get the code and build the dashboard
-git clone https://github.com/akshat-1/ArchLens-AI-Made-Easy.git
-cd ArchLens-AI-Made-Easy
+git clone https://github.com/akshat-1/archlens-ml.git
+cd archlens-ml
 npm --prefix frontend ci && npm --prefix frontend run build
 
 # 3. install the `archlens` command
@@ -159,8 +160,8 @@ winget install Git.Git OpenJS.NodeJS.LTS astral-sh.uv
 # open a new terminal so the tools are on PATH
 
 # 2. get the code and build the dashboard
-git clone https://github.com/akshat-1/ArchLens-AI-Made-Easy.git
-cd ArchLens-AI-Made-Easy
+git clone https://github.com/akshat-1/archlens-ml.git
+cd archlens-ml
 npm --prefix frontend ci; npm --prefix frontend run build
 
 # 3. install the `archlens` command
@@ -326,7 +327,7 @@ archlens export examples/mini_dit -o table.tex          # booktabs table with pa
 
 Presets: `neurips_pastel`, `okabe_ito` (colour-blind safe), `grayscale`; sans or serif type.
 Relabel nodes by double-clicking in Paper Studio — labels live in `.archlens.layout.json`, your
-code is never touched. PNG export from the CLI needs `pip install 'archlens[png]'`; the dashboard
+code is never touched. PNG export from the CLI needs `pip install 'archlens-ml[png]'`; the dashboard
 can rasterize PNGs in the browser without it.
 
 ### Edit an existing model
@@ -436,7 +437,7 @@ ArchLens also works these out on its own and reports what it did in the **Issues
 ## Development
 
 ```bash
-git clone https://github.com/akshat-1/ArchLens-AI-Made-Easy.git && cd ArchLens-AI-Made-Easy
+git clone https://github.com/akshat-1/archlens-ml.git && cd archlens-ml
 uv sync                                             # dev environment (no torch)
 npm --prefix frontend ci && npm --prefix frontend run build   # builds src/archlens/web_dist
 uv run archlens demo

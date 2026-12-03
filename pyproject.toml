@@ -3,7 +3,7 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "archlens"
+name = "archlens-ml"
 dynamic = ["version"]
 description = "Local-first visual analyzer, profiler, paper-figure generator and bidirectional editor for PyTorch architectures."
 readme = "README.md"
@@ -33,9 +33,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/akshat-1/ArchLens-AI-Made-Easy"
-Repository = "https://github.com/akshat-1/ArchLens-AI-Made-Easy"
-Issues = "https://github.com/akshat-1/ArchLens-AI-Made-Easy/issues"
+Homepage = "https://github.com/akshat-1/archlens-ml"
+Repository = "https://github.com/akshat-1/archlens-ml"
+Issues = "https://github.com/akshat-1/archlens-ml/issues"
 
 [project.optional-dependencies]
 png = ["resvg-py>=0.2"]
