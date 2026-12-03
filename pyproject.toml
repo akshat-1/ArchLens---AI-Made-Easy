@@ -12,6 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "Akshat Porwal" }]
 keywords = ["pytorch", "visualization", "architecture", "profiling", "static-analysis"]
 classifiers = [
+  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
@@ -30,6 +31,11 @@ dependencies = [
   "tomlkit>=0.12",
   "tomli>=2.0; python_version < '3.11'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/akshat-1/ArchLens-AI-Made-Easy"
+Repository = "https://github.com/akshat-1/ArchLens-AI-Made-Easy"
+Issues = "https://github.com/akshat-1/ArchLens-AI-Made-Easy/issues"
 
 [project.optional-dependencies]
 png = ["resvg-py>=0.2"]

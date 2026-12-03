@@ -4,11 +4,11 @@
 
 **See, check, measure and edit PyTorch architectures — locally, from your own code.**
 
-[![CI](https://github.com/akshat-1/ArchLens---AI-Made-Easy/actions/workflows/ci.yml/badge.svg)](https://github.com/akshat-1/ArchLens---AI-Made-Easy/actions/workflows/ci.yml)
+[![CI](https://github.com/akshat-1/ArchLens-AI-Made-Easy/actions/workflows/ci.yml/badge.svg)](https://github.com/akshat-1/ArchLens-AI-Made-Easy/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-3776AB?logo=python&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
 ![PyTorch](https://img.shields.io/badge/PyTorch-analysis%20%26%20codegen-EE4C2C?logo=pytorch&logoColor=white)
-![License](https://img.shields.io/badge/license-Apache--2.0-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [Features](#features) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Development](#development)
 
@@ -114,8 +114,8 @@ sudo apt install git nodejs npm          # Node 20+; if your distro's is older, 
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # 2. get the code and build the dashboard
-git clone https://github.com/akshat-1/ArchLens---AI-Made-Easy.git
-cd ArchLens---AI-Made-Easy
+git clone https://github.com/akshat-1/ArchLens-AI-Made-Easy.git
+cd ArchLens-AI-Made-Easy
 npm --prefix frontend ci && npm --prefix frontend run build
 
 # 3. install the `archlens` command
@@ -132,8 +132,8 @@ archlens demo
 brew install git node uv
 
 # 2. get the code and build the dashboard
-git clone https://github.com/akshat-1/ArchLens---AI-Made-Easy.git
-cd ArchLens---AI-Made-Easy
+git clone https://github.com/akshat-1/ArchLens-AI-Made-Easy.git
+cd ArchLens-AI-Made-Easy
 npm --prefix frontend ci && npm --prefix frontend run build
 
 # 3. install the `archlens` command
@@ -156,8 +156,8 @@ winget install Git.Git OpenJS.NodeJS.LTS astral-sh.uv
 # open a new terminal so the tools are on PATH
 
 # 2. get the code and build the dashboard
-git clone https://github.com/akshat-1/ArchLens---AI-Made-Easy.git
-cd ArchLens---AI-Made-Easy
+git clone https://github.com/akshat-1/ArchLens-AI-Made-Easy.git
+cd ArchLens-AI-Made-Easy
 npm --prefix frontend ci; npm --prefix frontend run build
 
 # 3. install the `archlens` command
@@ -393,7 +393,7 @@ ArchLens also works these out on its own and reports what it did in the **Issues
 ## Development
 
 ```bash
-git clone https://github.com/akshat-1/ArchLens---AI-Made-Easy.git && cd ArchLens---AI-Made-Easy
+git clone https://github.com/akshat-1/ArchLens-AI-Made-Easy.git && cd ArchLens-AI-Made-Easy
 uv sync                                             # dev environment (no torch)
 npm --prefix frontend ci && npm --prefix frontend run build   # builds src/archlens/web_dist
 uv run archlens demo
@@ -441,4 +441,4 @@ tests/            per-tier, editor, exporter, jobs, bundle, CLI and builder test
 
 ## License
 
-MIT License  (as declared in `pyproject.toml`).
+Released under the [MIT License](LICENSE).
