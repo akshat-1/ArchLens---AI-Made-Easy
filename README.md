@@ -488,6 +488,7 @@ smoke test.
 `.github/workflows/release.yml` builds the dashboard and wheel, smoke-tests it and publishes to
 PyPI via trusted publishing.
 
+How it works, and the known false positives: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 Design notes live in [`docs/ADR-001.md`](docs/ADR-001.md); the original brief is
 [`archlens_ai_agent_specification.md`](archlens_ai_agent_specification.md).
 
