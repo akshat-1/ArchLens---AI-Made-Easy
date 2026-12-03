@@ -59,6 +59,8 @@ artifacts = ["src/archlens/web_dist/**"]
 [tool.hatch.build.targets.sdist]
 include = ["src/archlens", "examples", "tests", "docs", "README.md"]
 exclude = ["docs/img"]  # README screenshots live in the git repo only
+# The built dashboard is gitignored; without this the sdist (and the wheel uv builds from it) lacks it.
+artifacts = ["src/archlens/web_dist/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
