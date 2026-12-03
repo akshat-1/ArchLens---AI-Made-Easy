@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 
 import pytest
@@ -44,7 +45,10 @@ def test_config_venv_links_interpreter_and_requires_torch():
     # The test interpreter has no torch -> linking it must be refused with a clear message.
     res = runner.invoke(app, ["config", "--venv", sys.executable])
     assert res.exit_code != 0
-    assert "no torch" in res.output
+    # The error is drawn in a box wrapped to the terminal width (a long Windows path splits the
+    # phrase across lines), so compare the words with colour codes, borders and wrapping removed.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "no torch" in " ".join(re.sub(r"[│╭╮╰╯─┌┐└┘]", " ", plain).split())
 
 
 def test_inspect_json_stdout(examples):
