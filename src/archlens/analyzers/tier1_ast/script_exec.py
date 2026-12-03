@@ -715,15 +715,28 @@ def _root_name(e: ast.expr) -> str | None:
     return e.id if isinstance(e, ast.Name) else None
 
 
+def _is_test_module(rel: str, tree: ast.Module) -> bool:
+    """Unit tests (pytest / unittest) call models to check them, not to evaluate them."""
+    p = PurePosixPath(rel)
+    if not (p.stem.startswith("test") or p.stem.endswith("_test") or "tests" in p.parts[:-1]):
+        return False
+    return any(isinstance(n, ast.Import | ast.ImportFrom)
+               and any((a.name if isinstance(n, ast.Import) else (n.module or "")).split(".")[0]
+                       in ("unittest", "pytest") for a in n.names)
+               for n in ast.walk(tree))
+
+
 def _is_no_grad(index: RepoIndex, mod: PyModule, e: ast.expr) -> bool:
+    """An explicit grad-mode context. `enable_grad()` counts too: gradients there are deliberate
+    (e.g. classifier guidance during sampling), so the missing-no_grad lint must not fire."""
     target = e.func if isinstance(e, ast.Call) else e
     q = index.qualname(mod, target) or ""
     tail = q.rsplit(".", 1)[-1] if q else (target.attr if isinstance(target, ast.Attribute) else "")
-    if tail in ("no_grad", "inference_mode"):
+    if tail in ("no_grad", "inference_mode", "enable_grad"):
         return True
     if tail == "set_grad_enabled" and isinstance(e, ast.Call) and e.args:
         a = e.args[0]
-        return isinstance(a, ast.Constant) and a.value is False
+        return isinstance(a, ast.Constant) and isinstance(a.value, bool)
     return False
 
 
@@ -752,6 +765,6 @@ def collect_facts(index: RepoIndex, configs: ConfigLoader) -> dict[str, ScriptFa
         facts = ScriptExecutor(index, mod, configs).run()
         defines_modules = any(c.is_module for c in mod.classes.values())
         is_entry = any(isinstance(st, ast.If) and _is_main_guard(st.test) for st in mod.tree.body)
-        facts.role = script_role(rel, facts, defines_modules, is_entry)
+        facts.role = "other" if _is_test_module(rel, mod.tree) else script_role(rel, facts, defines_modules, is_entry)
         out[rel] = facts
     return out

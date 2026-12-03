@@ -11,6 +11,8 @@ DECOUPLED_OR_L2 = {"AdamW", "Adam", "SGD", "Lion", "LAMB", "RAdam", "NAdam", "Ad
 
 
 def lint_optimizers(facts: dict[str, ScriptFacts], norm_node: str | None, sink: DiagSink) -> None:
+    if norm_node is None:  # no normalization layers in the model: nothing this advice applies to
+        return
     for rel, f in facts.items():
         for opt in f.optimizers:
             if opt.name not in DECOUPLED_OR_L2:

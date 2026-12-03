@@ -710,12 +710,14 @@ class Frame:
             return False
         if isinstance(e, ast.Call):
             f = e.func
-            if isinstance(f, ast.Name) and f.id in ("isinstance", "len", "hasattr", "callable", "getattr"):
+            # A plain-name call reads tensor *values* only via bool()/float()/int(); anything else
+            # (`exists(x)`, `is_tensor(x)`, `len(x)`, a repo helper) is taken to inspect the object.
+            if isinstance(f, ast.Name) and f.id not in ("bool", "float", "int", "any", "all"):
                 return False
-            if isinstance(f, ast.Attribute) and f.attr in SHAPE_METHODS:
+            if isinstance(f, ast.Attribute) and (f.attr in SHAPE_METHODS or f.attr.startswith("is_")):
                 return False
         if isinstance(e, ast.Attribute):
-            if e.attr in SHAPE_ATTRS or e.attr == "training":
+            if e.attr in SHAPE_ATTRS or e.attr == "training" or e.attr.startswith("is_"):
                 return False
             if isinstance(e.value, ast.Name) and e.value.id == "self":
                 return False

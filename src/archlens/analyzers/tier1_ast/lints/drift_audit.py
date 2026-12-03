@@ -46,6 +46,12 @@ def _final_size(transforms: list[tuple[str, dict, int]]) -> tuple[tuple[int, int
     return size, line
 
 
+def _all_sizes(transforms: list[tuple[str, dict, int]]) -> set[tuple[int, int]]:
+    """Every fixed crop size a training script uses (multi-crop: DINO-style global + local crops)."""
+    return {sz for i in range(len(transforms)) for sz in [_final_size(transforms[i:i + 1])[0]]
+            if sz is not None and -1 not in sz}
+
+
 def _normalize(transforms: list[tuple[str, dict, int]]) -> tuple[tuple | None, int | None]:
     for name, args, ln in transforms:
         if name == "Normalize":
@@ -90,6 +96,7 @@ def audit(index: RepoIndex, facts: dict[str, ScriptFacts], has_batchnorm: bool, 
     for tr in trains:
         t_norm, _ = _normalize(tr.transforms)
         t_size, _ = _final_size(tr.transforms)
+        t_sizes = _all_sizes(tr.transforms)
         for ev in evals:
             e_norm, e_norm_line = _normalize(ev.transforms)
             if t_norm is not None and e_norm is not None and t_norm != e_norm:
@@ -100,7 +107,8 @@ def audit(index: RepoIndex, facts: dict[str, ScriptFacts], has_batchnorm: bool, 
                     ev.rel, e_norm_line, None, "Share one preprocessing definition between train and eval.",
                 )
             e_size, e_size_line = _final_size(ev.transforms)
-            if t_size and e_size and -1 not in t_size and -1 not in e_size and t_size != e_size:
+            if (t_size and e_size and -1 not in t_size and -1 not in e_size and t_size != e_size
+                    and e_size not in t_sizes):
                 sink.add(
                     "PREPROC_DRIFT", "warning", "drift",
                     f"Final input resolution differs: train {t_size} vs eval {e_size} ({ev.rel}).",
