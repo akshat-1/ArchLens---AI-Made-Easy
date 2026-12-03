@@ -404,7 +404,8 @@ def demo(
     from archlens.server import make_state, serve
 
     ex = examples_dir()
-    roots = [ex / name for name in ("mini_dit", "buggy_cnn", "keras_cnn", "flax_mlp") if (ex / name).is_dir()]
+    roots = [ex / name for name in ("mini_dit", "deepseek_v3", "buggy_cnn", "keras_cnn", "flax_mlp")
+             if (ex / name).is_dir()]
     if not roots:
         typer.echo(f"error: bundled examples not found at {ex}", err=True)
         raise typer.Exit(2)

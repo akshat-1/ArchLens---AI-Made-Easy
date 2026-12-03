@@ -489,7 +489,7 @@ class _InitExec:
                     except Exception:
                         pass
         elif isinstance(s, ast.If):
-            t = self.ev.eval(s.test)
+            t = self._test(s.test)
             if t.known:
                 self.run(s.body if t.value else s.orelse)
             else:
@@ -598,14 +598,49 @@ class _InitExec:
             for t, v in zip(target.elts, value.elts, strict=False):
                 self.assign(t, v)
 
+    @property
+    def param_dtypes(self) -> dict[str, str]:
+        if not hasattr(self, "_param_dtypes"):
+            self._param_dtypes: dict[str, str] = {}
+        return self._param_dtypes
+
+    def _test(self, test: ast.expr) -> V:
+        """``if self.weight.element_size() == 1:`` is decided by the dtype the parameter was declared with."""
+        from archlens.analyzers.tier1_ast.values import DTYPE_BYTES
+
+        if (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq | ast.NotEq)
+                and isinstance(test.left, ast.Call) and isinstance(test.left.func, ast.Attribute)
+                and test.left.func.attr == "element_size" and isinstance(test.left.func.value, ast.Attribute)
+                and isinstance(test.left.func.value.value, ast.Name) and test.left.func.value.value.id == "self"):
+            dt = self.param_dtypes.get(test.left.func.value.attr)
+            rhs = self.ev.eval(test.comparators[0])
+            if dt in DTYPE_BYTES and rhs.known:
+                same = DTYPE_BYTES[dt] == rhs.value
+                return V(same if isinstance(test.ops[0], ast.Eq) else not same, "expression")
+        return self.ev.eval(test)
+
     def declare(self, attr: str, value: ast.expr, at: ast.AST) -> None:
         loc = SourceLoc(file=self.mod.rel, line=at.lineno, col=at.col_offset)
+        if isinstance(value, ast.IfExp):  # `nn.Parameter(...) if self.dim == 7168 else None`, test known
+            test = self.ev.eval(value.test)
+            if test.known and isinstance(test.value, bool | int | str | type(None)):
+                branch = value.body if test.value else value.orelse
+                if isinstance(branch, ast.Constant) and branch.value is None:
+                    return
+                return self.declare(attr, branch, at)
         # nn.Parameter / buffers
         if isinstance(value, ast.Call):
             q = self.tb.index.qualname(self.mod, value.func)
             if q in ("torch.nn.Parameter", "torch.nn.parameter.Parameter", "flax.nnx.Param", "flax.nnx.Variable",
                      "tensorflow.Variable"):
                 self.inst.param_attrs[attr] = (loc, "Parameter")
+                inner = value.args[0] if value.args else None
+                dt = next((k.value for k in inner.keywords if k.arg == "dtype"), None) \
+                    if isinstance(inner, ast.Call) else None
+                if dt is not None:
+                    v = self.ev.eval(dt)
+                    if v.known and isinstance(v.value, str):
+                        self.param_dtypes[attr] = v.value
                 self.inst.param_counts[attr] = _tensor_numel(self, value.args[0] if value.args else None)
                 return
             f = value.func

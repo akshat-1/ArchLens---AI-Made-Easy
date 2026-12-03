@@ -212,7 +212,7 @@ def verify(
             "Reload to pick up the external changes, then redo the edit."]))
         return done(False)
     if base_ir is None or base_ir.repo_hash != current:
-        base_ir = analyze_tier1(repo, entry).ir
+        base_ir = analyze_tier1(repo, entry, settings.model.input_shapes, settings.model.init_kwargs).ir
 
     # ---- apply ops (stage 2 work), re-analysing between ops so ids stay meaningful
     ws = Workspace(repo)
@@ -237,7 +237,7 @@ def verify(
                         return done(False)
             t0 = time.perf_counter()
             shadow = mk(changes)
-            t1_new = analyze_tier1(shadow, entry)
+            t1_new = analyze_tier1(shadow, entry, settings.model.input_shapes, settings.model.init_kwargs)
             timings[f"tier1_op{i}"] = round((time.perf_counter() - t0) * 1000, 1)
             bad = _mutation_check(op, cur_ir, t1_new.ir)
             if bad:

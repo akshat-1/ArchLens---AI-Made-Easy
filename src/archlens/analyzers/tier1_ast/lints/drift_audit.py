@@ -58,7 +58,7 @@ def _normalize(transforms: list[tuple[str, dict, int]]) -> tuple[tuple | None, i
 
 
 def audit(index: RepoIndex, facts: dict[str, ScriptFacts], has_batchnorm: bool, sink: DiagSink,
-          framework: str = "pytorch") -> None:
+          framework: str = "pytorch", mode_sensitive: bool = True) -> None:
     trains = [f for f in facts.values() if f.role == "train"]
     evals = [f for f in facts.values() if f.role == "eval"]
 
@@ -68,7 +68,7 @@ def audit(index: RepoIndex, facts: dict[str, ScriptFacts], has_batchnorm: bool, 
             if not calls:
                 continue
             first = min(calls, key=lambda c: c.line)
-            if not evals_:
+            if not evals_ and mode_sensitive:
                 sink.add(
                     "MISSING_EVAL_MODE", "warning", "drift",
                     f"Model is run for evaluation in `{f.rel}` ({label}) without `model.eval()`; "

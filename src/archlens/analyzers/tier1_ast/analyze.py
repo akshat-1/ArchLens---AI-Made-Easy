@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from archlens.analyzers.tier1_ast.catalog import layer_info
 from archlens.analyzers.tier1_ast.diagnostics import DiagSink
@@ -235,7 +236,41 @@ def builder_inputs(root: Path) -> dict[str, list[int]]:
     return {"x": dims}
 
 
-def analyze_tier1(root: Path, entry: str | None = None, input_shapes: dict[str, list[int]] | None = None) -> Tier1Result:
+def _user_init_kwargs(index: RepoIndex, ci: ClassInfo, args: list[V], kwargs: dict[str, V],
+                      user: dict[str, Any]) -> tuple[list[V], dict[str, V]]:
+    """``[model] init_kwargs`` from .archlens.toml: a dict updates the fields of a config object the
+    scripts build (``args = { n_layers = 61 }`` on ``Transformer(args)``), anything else replaces the value."""
+    from archlens.analyzers.tier1_ast.values import DataclassInst
+
+    if not user:
+        return args, kwargs
+    init = index.mro_method(ci, "__init__")
+    names = [p.arg for p in init[1].args.posonlyargs + init[1].args.args][1:] if init else []
+    args, kwargs = list(args), dict(kwargs)
+
+    def val(v: Any, key: str) -> V:
+        return V(v, "config", ".archlens.toml", config_key=f"model.init_kwargs.{key}")
+
+    for k, v in user.items():
+        pos = names.index(k) if k in names and names.index(k) < len(args) else -1
+        cur = args[pos] if pos >= 0 else kwargs.get(k)
+        if isinstance(v, dict) and cur is not None and isinstance(cur.value, DataclassInst):
+            inst = cur.value
+            fields = {**inst.fields, **{f: val(x, f"{k}.{f}") for f, x in v.items()}}
+            new = V(DataclassInst(inst.cls, fields), cur.prov, cur.ref, cur.expr, cur.config_key)
+        elif isinstance(v, dict) and "__class__" not in v:
+            continue  # a config object static analysis can't build: Tier 2 still applies it
+        else:
+            new = val(v, k)
+        if pos >= 0:
+            args[pos] = new
+        else:
+            kwargs[k] = new
+    return args, kwargs
+
+
+def analyze_tier1(root: Path, entry: str | None = None, input_shapes: dict[str, list[int]] | None = None,
+                  init_kwargs: dict[str, Any] | None = None) -> Tier1Result:
     root = Path(root).resolve()
     index = RepoIndex(root)
     configs = ConfigLoader(root)
@@ -267,6 +302,7 @@ def analyze_tier1(root: Path, entry: str | None = None, input_shapes: dict[str, 
     if entry_ci is not None:
         args, kwargs = _bindings(entry_ci, facts)
         args, kwargs = _inferred_configs(index, configs, entry_ci, args, kwargs, sink)
+        args, kwargs = _user_init_kwargs(index, entry_ci, args, kwargs, init_kwargs or {})
         tree = TreeBuilder(index, configs).build_root(entry_ci, args, kwargs)
         fold_identical_runs(tree)
         for inst in tree.walk():
@@ -349,7 +385,9 @@ def analyze_tier1(root: Path, entry: str | None = None, input_shapes: dict[str, 
     lint_optimizers(facts, norm_node, sink)
     has_bn = any(n.op_type == "BatchNorm" and n.label != "SyncBatchNorm" for n in nodes)
     family = FAMILY[entry_ci.framework] if entry_ci is not None else "tensorflow" if builder is not None else "pytorch"
-    audit(index, facts, has_bn, sink, family)
+    # eval() only matters with Dropout / BatchNorm (or layers static analysis can't see into)
+    mode_sensitive = tree is None or any(n.op_type in ("Dropout", "BatchNorm", "External") for n in nodes)
+    audit(index, facts, has_bn, sink, family, mode_sensitive)
     lint_optimizers_framework(facts, norm_node, sink, family)
 
     # Attach node ids to class-level diagnostics via declaration location.

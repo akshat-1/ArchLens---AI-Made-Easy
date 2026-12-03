@@ -115,7 +115,7 @@ def inspect_repo(
     on_progress: Callable[[float, str], None] | None = None,
 ) -> InspectResult:
     repo = Path(repo).resolve()
-    t1 = analyze_tier1(repo, entry or settings.model.entry, settings.model.input_shapes)
+    t1 = analyze_tier1(repo, entry or settings.model.entry, settings.model.input_shapes, settings.model.init_kwargs)
     ir = t1.ir
     framework = ir.model_meta.framework if ir.model_meta is not None else "pytorch"
     python = worker_python(settings, repo, framework)

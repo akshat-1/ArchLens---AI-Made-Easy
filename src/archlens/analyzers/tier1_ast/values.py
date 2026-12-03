@@ -500,6 +500,8 @@ class Evaluator:
     def _call(self, node: ast.Call) -> V:
         q = self.index.qualname(self.mod, node.func)
         args = node.args
+        if q == "torch.get_default_dtype" and not args:  # float32 unless the repo changes it at run time
+            return V("float32", "expression", self.loc(node), self.text(node))
         # Path / open / config loaders
         if q in ("pathlib.Path", "Path", "pathlib.PurePath"):
             if args:
@@ -737,6 +739,10 @@ def _make_object(self: Evaluator, ci: ClassInfo, call: ast.Call | None) -> Datac
 
 Evaluator.make_object = _make_object  # type: ignore[attr-defined]
 
+
+DTYPE_BYTES = {"float32": 4, "float": 4, "float16": 2, "half": 2, "bfloat16": 2, "float64": 8, "double": 8,
+               "int8": 1, "int32": 4, "int64": 8, "long": 8, "uint8": 1, "bool": 1, "float8_e4m3fn": 1,
+               "float8_e5m2": 1}
 
 _DTYPES = {
     "float32", "float", "float16", "half", "bfloat16", "float64", "double", "int8", "int32",

@@ -224,7 +224,7 @@ another file or repo next to the current one, and **New model…** to start from
 
 | Command | What it does |
 |---|---|
-| `archlens demo` | Dashboard preloaded with the bundled examples and a 4-tier report. |
+| `archlens demo` | Dashboard preloaded with the bundled examples (including the full 671B DeepSeek-V3) and a 4-tier report. |
 | `archlens inspect <repo \| file.py>` | Analyze and open the dashboard. `--json out.json` for headless output, `--tier 1/2/3/4/auto`, `--weights ckpt`, `--port`, `--no-browser`. |
 | `archlens analyze <repo> -o report.archlens` | Headless analysis (e.g. on a GPU server) into a portable report bundle. |
 | `archlens view report.archlens` | Open a bundle read-only; needs neither the repo nor torch. |
@@ -478,7 +478,7 @@ src/archlens/
   ir/             frozen IR schema, merge and diff
   bundle.py  ci_diff.py  server.py  cli.py
 frontend/         React + React Flow dashboard (built into src/archlens/web_dist)
-examples/         mini_dit (clean), buggy_cnn (one of every lint), keras_cnn, flax_mlp, demo report bundle
+examples/         mini_dit (clean), deepseek_v3 (671B, MIT code), buggy_cnn (one of every lint), keras_cnn, flax_mlp, demo report bundle
 tests/            per-tier, editor, exporter, jobs, bundle, CLI and builder tests
 ```
 
