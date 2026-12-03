@@ -489,6 +489,14 @@ class Evaluator:
                 return V(q.rsplit(".", 1)[-1], "literal", self.loc(node), self.text(node))
             if q == "math.pi":
                 return V(math.pi, "literal", self.loc(node), self.text(node))
+            dotted, _, attr = q.rpartition(".")  # vgg.cfgs: a constant of another repo module
+            other = self.index.modules.get(dotted)
+            if other is not None and other is not self.mod and attr in other.constants and len(self._const_stack) < 8:
+                self._const_stack.add(q)
+                try:
+                    return Evaluator(self.index, other, {}, self.configs).eval(other.constants[attr])
+                finally:
+                    self._const_stack.discard(q)
         return self._class_ref(node, self.text(node))
 
     def _subscript(self, node: ast.Subscript) -> V:

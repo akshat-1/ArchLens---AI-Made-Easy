@@ -33,6 +33,7 @@ into your environments.
 
 - [Features](#features)
 - [Screenshots](#screenshots)
+- [Accuracy](#accuracy)
 - [Installation](#installation)
   - [Requirements](#requirements)
   - [Linux](#linux) · [macOS](#macos) · [Windows](#windows)
@@ -89,6 +90,18 @@ ArchLens works in four tiers. Each is optional and each adds detail:
 | ![New model dialog](docs/img/new-model.png) | ![Builder: layer stack with live shapes](docs/img/builder.png) |
 
 ![Builder code tab: the generated model.py](docs/img/builder-code.png)
+
+## Accuracy
+
+Parameter and FLOP counts are checked against PyTorch, torchinfo and fvcore on 12 well-known models
+(ResNet, VGG, DenseNet, MobileNet, EfficientNet, ConvNeXt, ViT, Swin, GPT-2, BERT):
+
+- **Tier 2** matches PyTorch's parameter count and FLOP counter on all 12.
+- **Tier 1**, reading torchvision's source without running anything, gets the exact parameter count for 5 of
+  the 10 torchvision models. For the other 5 it gives a lower bound and names the parts Tier 2 must size;
+  it never reports a wrong total.
+
+Full tables and how to rerun them: [docs/VALIDATION.md](docs/VALIDATION.md).
 
 ## Installation
 

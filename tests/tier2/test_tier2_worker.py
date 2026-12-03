@@ -262,3 +262,30 @@ def test_script_style_moe_repo(make_repo, torch_python):
     assert any("bfloat16" in d.message for d in ir.diagnostics if d.code == "TIER2_NOTE")
     assert nodes["proj"].tier2_metrics.output_shapes == [[2, 16, 16]]  # tokens -> int64 [B, T]
     assert nodes["embed"].tier2_metrics.input_shapes == [[2, 16]]
+
+
+def test_forward_that_reads_tensor_values_is_traced_with_a_note(make_repo, torch_python):
+    # Hugging Face style: `if mask.all():` picks a code path from the *values* of an input
+    repo = make_repo({"model.py": """
+        import torch
+        import torch.nn as nn
+
+
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.emb = nn.Embedding(100, 16)
+                self.fc = nn.Linear(16, 4)
+
+            def forward(self, input_ids):
+                mask = input_ids != 0
+                x = self.emb(input_ids)
+                if not mask.all():
+                    x = x * mask.unsqueeze(-1)
+                return self.fc(x)
+    """})
+    res = inspect_repo(repo, _settings(torch_python, input_shapes={"input_ids": [2, 8]}), "2")
+    assert res.effective_tier == 2, res.banners
+    fc = {n.id: n for n in res.ir.nodes}["fc"].tier2_metrics
+    assert fc.output_shapes == [[2, 8, 4]] and res.ir.model_meta.total_flops
+    assert any("assuming each is 1 / True" in d.message for d in res.ir.diagnostics)

@@ -386,7 +386,29 @@ def _data_dependent(e: BaseException) -> bool:
     return False
 
 
-def run_forward(model: Any, fm: Any, names: list[str], specs: dict[str, Any], mod_names: dict[int, str]):
+def _assume_scalars() -> Any:
+    """A dispatch mode answering value reads (``.item()``, ``if mask.all():``) with 1 / True, so models that
+    check their inputs' *values* (Hugging Face attention masks) can still be traced for shapes."""
+    import torch
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class AssumeScalars(TorchDispatchMode):
+        count = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # noqa: ANN001
+            if func is torch.ops.aten._local_scalar_dense.default:
+                AssumeScalars.count += 1
+                t = args[0]
+                return True if t.dtype == torch.bool else 1.0 if t.dtype.is_floating_point else 1
+            return func(*args, **(kwargs or {}))
+
+    return AssumeScalars()
+
+
+def run_forward(model: Any, fm: Any, names: list[str], specs: dict[str, Any], mod_names: dict[int, str],
+                assume: Any = None):
+    import contextlib
+
     from torch.utils.flop_counter import FlopCounterMode
 
     rec = Recorder(model, mod_names)
@@ -395,7 +417,7 @@ def run_forward(model: Any, fm: Any, names: list[str], specs: dict[str, Any], mo
         # native kernel) that FlopCounterMode cannot see. Fake tensors make autograd free.
         with fm:
             kwargs = _build_args(names, specs)
-            with FlopCounterMode(display=False) as fc:
+            with FlopCounterMode(display=False) as fc, (assume or contextlib.nullcontext()):
                 rec.flop_counter = fc
                 out = model(**kwargs)
             total = int(fc.get_total_flops())
@@ -529,6 +551,16 @@ def trace(ctx: Ctx) -> dict[str, Any]:
             ran = sum(len(c) for c in getattr(e, "archlens_calls", {}).values())
             if _data_dependent(e) and (furthest is None or ran > furthest[0]):
                 furthest = (ran, e, specs)
+    if result is None and furthest is not None:
+        # The model reads tensor values (if mask.all(): ...): retry assuming 1 / True for each read.
+        assume = _assume_scalars()
+        try:
+            result = run_forward(model, fm, names, furthest[2], mod_names, assume)
+            chosen = furthest[2]
+            ctx.warn(f"forward() reads {type(assume).count} tensor value(s) (e.g. `.item()` or `if mask.all():`); "
+                     "Tier 2 traced it assuming each is 1 / True (no padding, all checks pass).")
+        except Exception:  # noqa: BLE001 - keep the original failure
+            pass
     if result is None and furthest is not None and furthest[0] > 0:
         # MoE routing etc.: the inputs were right, the model just branches on tensor *values*.
         ran, e, specs = furthest
