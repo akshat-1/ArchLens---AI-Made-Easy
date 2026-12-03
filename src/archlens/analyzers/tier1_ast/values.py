@@ -96,6 +96,15 @@ class DataclassInst(_Opaque):
     fields: dict[str, V]
 
 
+@dataclass(frozen=True, eq=False)
+class ClassRef(_Opaque):
+    """A layer / module class used as a value: ``norm_layer = nn.BatchNorm2d``, ``ResNet(BasicBlock, ...)``,
+    ``partial(nn.LayerNorm, eps=1e-6)`` (the preset keyword arguments in ``kwargs``)."""
+
+    q: str
+    kwargs: tuple[tuple[str, V], ...] = ()
+
+
 @dataclass
 class ArgsNS(_Opaque):
     fields: dict[str, V] = field(default_factory=dict)
@@ -317,7 +326,16 @@ class Evaluator:
                 self._const_stack.discard(name)
         if name == "__file__":
             return V(PathV(self.mod.rel), "literal")
-        return V(expr=name)
+        return self._class_ref(ast.Name(id=name), name)
+
+    def _class_ref(self, node: ast.expr, text: str) -> V:
+        """A name that refers to a layer or repo class evaluates to a ClassRef (still not a 'known' value)."""
+        from archlens.analyzers.tier1_ast.catalog import layer_info
+
+        q = self.index.qualname(self.mod, node)
+        if q and (layer_info(q) is not None or self.index.class_for(q) is not None):
+            return V(ClassRef(q), "literal", None, text)
+        return V(expr=text)
 
     # ----------------------------------------------------------- main
     def eval(self, node: ast.AST | None) -> V:
@@ -449,16 +467,30 @@ class Evaluator:
             return V(expr=self.text(node))
         if isinstance(obj, DictV) and node.attr in obj.items_:
             return obj.items_[node.attr]
+        if isinstance(obj, ClassRef):  # block.expansion: a class attribute
+            ci = self.index.class_for(obj.q)
+            found = self.index.class_attr(ci, node.attr) if ci is not None else None
+            if found is not None:
+                return Evaluator(self.index, found[0].module, {}, self.configs).eval(found[1])
+            return V(expr=self.text(node))
         q = self.index.qualname(self.mod, node)
         if q:
             if q.startswith("torch.") and q.rsplit(".", 1)[-1] in _DTYPES:
                 return V(q.rsplit(".", 1)[-1], "literal", self.loc(node), self.text(node))
             if q == "math.pi":
                 return V(math.pi, "literal", self.loc(node), self.text(node))
-        return V(expr=self.text(node))
+        return self._class_ref(node, self.text(node))
 
     def _subscript(self, node: ast.Subscript) -> V:
         base = self.eval(node.value)
+        if isinstance(node.slice, ast.Slice):  # hidden_channels[:-1]
+            parts = [self.eval(p) if p is not None else V(None, "literal")
+                     for p in (node.slice.lower, node.slice.upper, node.slice.step)]
+            if base.known and isinstance(base.value, list | tuple | str) and all(
+                    p.known and (p.value is None or isinstance(p.value, int)) for p in parts):
+                return V(base.value[slice(*(p.value for p in parts))], "expression", base.ref, self.text(node),
+                         base.config_key)
+            return V(expr=self.text(node))
         key = self.eval(node.slice)
         if not key.known:
             return V(expr=self.text(node))
@@ -500,6 +532,11 @@ class Evaluator:
     def _call(self, node: ast.Call) -> V:
         q = self.index.qualname(self.mod, node.func)
         args = node.args
+        if q == "functools.partial" and args:  # partial(nn.LayerNorm, eps=1e-6)
+            f = self.eval(args[0])
+            if isinstance(f.value, ClassRef) and len(args) == 1:
+                kw = tuple((k.arg, self.eval(k.value)) for k in node.keywords if k.arg)
+                return V(ClassRef(f.value.q, f.value.kwargs + kw), "expression", self.loc(node), self.text(node))
         if q == "torch.get_default_dtype" and not args:  # float32 unless the repo changes it at run time
             return V("float32", "expression", self.loc(node), self.text(node))
         # Path / open / config loaders

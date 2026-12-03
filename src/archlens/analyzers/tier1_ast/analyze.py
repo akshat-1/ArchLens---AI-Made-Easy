@@ -322,9 +322,13 @@ def analyze_tier1(root: Path, entry: str | None = None, input_shapes: dict[str, 
                     source_init=SourceLoc(file=builder.mod.rel, line=builder.line_span[0], col=0))  # type: ignore[attr-defined]
         ForwardExec(index, configs, gb).run_builder(tree, builder.mod, builder.body, builder.fdef)  # type: ignore[arg-type]
 
-    # Run every other module class standalone (default args) to collect forward lints.
+    # Run every other module class standalone (default args) to collect forward lints: those in the files the
+    # model is built from (a vendored library's unrelated models are not the user's concern).
+    model_files = {i.cls.module.rel for i in tree.walk() if i.cls is not None} if tree is not None else None
     for ci in index.module_classes():
         if entry_ci is not None and ci.key == entry_ci.key:
+            continue
+        if model_files and ci.module.rel not in model_files:
             continue
         try:
             sub_tree = TreeBuilder(index, configs).build_root(ci, [], {})

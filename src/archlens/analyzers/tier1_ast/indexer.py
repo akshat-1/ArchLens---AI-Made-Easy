@@ -316,6 +316,25 @@ class RepoIndex:
                     stack.append(bc)
         return None
 
+    def class_attr(self, ci: ClassInfo, name: str) -> tuple[ClassInfo, ast.expr] | None:
+        """The class-body value of ``name`` (``expansion = 4``), searched along the MRO. None when the repo
+        reassigns it anywhere (``Linear.dtype = torch.float8_e4m3fn``): then its value depends on run time."""
+        if not hasattr(self, "_reassigned"):
+            self._reassigned: set[tuple[str, str]] = set()
+            for mod in self.modules.values():
+                for n in ast.walk(mod.tree) if mod.tree is not None else ():
+                    for t in n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(
+                            n, ast.AugAssign | ast.AnnAssign) else []:
+                        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name):
+                            self._reassigned.add((t.value.id, t.attr))
+        for c in self.mro_classes(ci):
+            for st in c.node.body:
+                t = st.targets[0] if isinstance(st, ast.Assign) and len(st.targets) == 1 else \
+                    st.target if isinstance(st, ast.AnnAssign) and st.value is not None else None
+                if isinstance(t, ast.Name) and t.id == name:
+                    return None if (c.name, name) in self._reassigned else (c, st.value)  # type: ignore[return-value]
+        return None
+
     def mro_classes(self, ci: ClassInfo) -> list[ClassInfo]:
         out: list[ClassInfo] = []
         stack = [ci]

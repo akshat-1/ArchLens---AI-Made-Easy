@@ -8,7 +8,7 @@ append-loop forms), ``nn.Parameter`` attributes and plain-list module containers
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from archlens.analyzers.tier1_ast.catalog import TORCH_LAYERS, LayerInfo, layer_info
@@ -16,16 +16,29 @@ from archlens.analyzers.tier1_ast.frameworks import profile
 from archlens.analyzers.tier1_ast.indexer import ClassInfo, PyModule, RepoIndex
 from archlens.analyzers.tier1_ast.values import (
     UNKNOWN,
+    ClassRef,
     ConfigLoader,
     DataclassInst,
     Evaluator,
     V,
+    _Opaque,
     mapping_items,
 )
 from archlens.ir.schema import SourceLoc
 
 MAX_DEPTH = 24
 MAX_UNROLL = 64
+
+
+@dataclass(frozen=True, eq=False)
+class ModuleExpr(_Opaque):
+    """A module constructed into a local variable (``downsample = nn.Sequential(...)``), kept unbuilt so it
+    can be instantiated where it is finally assigned, possibly inside another module's ``__init__``."""
+
+    expr: ast.expr
+    env: dict[str, V]
+    self_env: dict[str, V]
+    mod: PyModule
 
 
 @dataclass
@@ -36,6 +49,7 @@ class ChildSpec:
     env: dict[str, V]
     repeat: int = 1
     name: str | None = None  # explicit name (ModuleDict / OrderedDict)
+    self_env: dict[str, V] | None = None  # the owner's attributes when the spec was queued (self.inplanes)
 
 
 @dataclass
@@ -203,6 +217,15 @@ class TreeBuilder:
             if fn is None or owner is None:
                 return
             inst.has_super_init = _has_super_init(fn)
+            for c in self.index.mro_classes(ci):  # class attributes read as self.expansion
+                for st in c.node.body:
+                    t = st.targets[0] if isinstance(st, ast.Assign) and len(st.targets) == 1 else \
+                        st.target if isinstance(st, ast.AnnAssign) and st.value is not None else None
+                    if isinstance(t, ast.Name) and t.id not in inst.self_env:
+                        found = self.index.class_attr(ci, t.id)
+                        v = Evaluator(self.index, found[0].module, {}, self.configs).eval(found[1]) if found else V()
+                        if v.known:
+                            inst.self_env[t.id] = v
             saved_locals = getattr(self, "_local_modules", {})
             self._local_modules = {}  # scope `layer = nn.X(...)` bindings to this __init__
             ex = _InitExec(self, inst, owner.module, env)
@@ -212,26 +235,37 @@ class TreeBuilder:
                 if build is not None:
                     _InitExec(self, inst, build[0].module, {}).run(build[1].body)
             self._local_modules = saved_locals
-            # Inherited parent __init__ via super().__init__(...) in a local base class.
-            for parent_call in ex.super_calls:
-                base = next(
-                    (self.index.classes[b] for b in owner.base_refs if b in self.index.classes),
-                    None,
-                )
-                if base is not None and base.is_module:
-                    pargs = [ex.ev.eval(x) for x in parent_call.args]
-                    pkw = {kw.arg: ex.ev.eval(kw.value) for kw in parent_call.keywords if kw.arg}
-                    penv, powner, pfn = self.bind_init(base, pargs, pkw)
-                    if pfn is not None and powner is not None:
-                        _InitExec(self, inst, powner.module, penv).run(pfn.body)
+            self._super_inits(inst, owner, ex)
         finally:
             self._stack.pop()
 
+    def _super_inits(self, inst: Inst, owner: ClassInfo, ex: _InitExec, depth: int = 0) -> None:
+        """``super().__init__(...)``: run a local base class's ``__init__`` (and its own super calls); for an
+        ``nn.Sequential`` / ``nn.ModuleList`` base, the arguments are the module's children."""
+        for parent_call in ex.super_calls:
+            base = next((self.index.classes[b] for b in owner.base_refs if b in self.index.classes), None)
+            if base is not None and base.is_module and depth < MAX_DEPTH:
+                pargs = [ex.ev.eval(x) for x in parent_call.args]
+                pkw = {kw.arg: ex.ev.eval(kw.value) for kw in parent_call.keywords if kw.arg}
+                penv, powner, pfn = self.bind_init(base, pargs, pkw)
+                if pfn is not None and powner is not None:
+                    sub = _InitExec(self, inst, powner.module, penv)
+                    sub.run(pfn.body)
+                    self._super_inits(inst, powner, sub, depth + 1)
+                continue
+            info = next((layer_info(b) for b in owner.base_refs if layer_info(b) is not None), None)
+            if info is not None and info.container and parent_call.args:
+                specs: list[ChildSpec] = []
+                for a in parent_call.args:  # class MLP(nn.Sequential): ... super().__init__(*layers)
+                    specs.extend(ex._seq(a))
+                self.add_specs(inst, [sp for sp in specs if _spec_is_module(self, sp, ex.mod)], ex.mod)
+
     # ------------------------------------------------------------- children
     def make_child(
-        self, parent: Inst, name: str, expr: ast.expr, env: dict[str, V], mod: PyModule, repeat: int = 1
+        self, parent: Inst, name: str, expr: ast.expr, env: dict[str, V], mod: PyModule, repeat: int = 1,
+        self_env: dict[str, V] | None = None,
     ) -> Inst | None:
-        ev = Evaluator(self.index, mod, env, self.configs, parent.self_env)
+        ev = Evaluator(self.index, mod, env, self.configs, parent.self_env if self_env is None else self_env)
         while isinstance(expr, ast.IfExp):
             # self.ffn = MLP(...) if layer_id < n_dense else MoE(...)   /   Expert(...) if ok else None
             t = ev.eval(expr.test)
@@ -247,6 +281,11 @@ class TreeBuilder:
             q = self.index.qualname(mod, expr.func)
             if q in INPUT_REFS:
                 return None  # keras.Input inside a Sequential list: an input spec, not a layer
+            preset: dict[str, V] = {}
+            if layer_info(q) is None and self.index.class_for(q) is None:
+                fv = ev.eval(expr.func)  # norm_layer(64), block(...): a class held in a variable
+                if isinstance(fv.value, ClassRef):
+                    q, preset = fv.value.q, dict(fv.value.kwargs)
             info = layer_info(q)
             if info is not None and info.container:
                 cont = Inst(
@@ -254,6 +293,7 @@ class TreeBuilder:
                     kind="container", class_ref=q, parent=parent, repeat_count=rep,
                     editability="editable", source_init=loc, container=q.rsplit(".", 1)[-1],
                 )
+                cont.self_env = dict(ev.self_env or {})  # nn.Sequential(conv1x1(self.inplanes, ...))
                 self._fill_container(cont, expr, env, mod)
                 return cont
             if info is not None:
@@ -263,7 +303,7 @@ class TreeBuilder:
                     editability="managed" if mod.in_managed_region(expr.lineno) else "editable",
                     source_init=loc, layer=info,
                 )
-                leaf.params = bind_layer_params(info, expr, ev)
+                leaf.params = {**preset, **bind_layer_params(info, expr, ev)}
                 leaf.framework = _fw(q)
                 if info.op_type == "TransformerStack":
                     self._expand_transformer_stack(leaf, expr, env, mod)
@@ -276,7 +316,7 @@ class TreeBuilder:
                     editability="managed" if mod.in_managed_region(expr.lineno) else "editable",
                 )
                 cargs = []
-                ckw: dict[str, V] = {}
+                ckw: dict[str, V] = dict(preset)
                 for a in expr.args:
                     if isinstance(a, ast.Starred):
                         continue
@@ -307,7 +347,7 @@ class TreeBuilder:
                 ret = next((s.value for s in ast.walk(fdef) if isinstance(s, ast.Return) and s.value), None)
                 if ret is not None and isinstance(ret, ast.Call):
                     fenv = _bind_function(ev, fdef, expr, Evaluator(self.index, fmod, {}, self.configs))
-                    return self.make_child(parent, name, ret, fenv, fmod, repeat)
+                    return self.make_child(parent, name, ret, fenv, fmod, repeat)  # self_env: not in a function
         return None
 
     def _expand_transformer_stack(self, leaf: Inst, call: ast.Call, env: dict[str, V], mod: PyModule) -> None:
@@ -354,7 +394,7 @@ class TreeBuilder:
         idx = len(cont.children)
         for spec in specs:
             name = spec.name if spec.name is not None else str(idx)
-            child = self.make_child(cont, name, spec.expr, spec.env, mod, spec.repeat)
+            child = self.make_child(cont, name, spec.expr, spec.env, mod, spec.repeat, spec.self_env)
             if child is not None:
                 if spec.repeat > 1:
                     child.collapsed = True
@@ -531,8 +571,7 @@ class _InitExec:
             lv = f.value.id
             if lv in self.list_vars and f.attr == "append" and call.args:
                 self.list_vars[lv].extend(
-                    ChildSpec(sp.expr, sp.env, sp.repeat * self._loop_repeat(), sp.name)
-                    for sp in self._seq_item(call.args[0])
+                    replace(sp, repeat=sp.repeat * self._loop_repeat()) for sp in self._seq_item(call.args[0])
                 )
                 return
             if lv in self.list_vars and f.attr == "extend" and call.args:
@@ -545,7 +584,7 @@ class _InitExec:
                 cont = self.inst.children[owner.attr]
                 if f.attr in ("append", "extend") and call.args and cont.kind == "container":
                     specs = self._seq_item(call.args[0]) if f.attr == "append" else self._seq(call.args[0])
-                    specs = [ChildSpec(sp.expr, sp.env, sp.repeat * self._loop_repeat(), sp.name) for sp in specs]
+                    specs = [replace(sp, repeat=sp.repeat * self._loop_repeat()) for sp in specs]
                     self.tb.add_specs(cont, specs, self.mod)
         if isinstance(f, ast.Attribute) and f.attr in ("add_module", "register_module") and len(call.args) >= 2:
             if isinstance(f.value, ast.Name) and f.value.id == "self":
@@ -560,10 +599,11 @@ class _InitExec:
                 )
 
     def _seq_item(self, e: ast.expr) -> list[ChildSpec]:
-        return [ChildSpec(e, dict(self.env), 1)]
+        return [ChildSpec(e, dict(self.env), 1, self_env=dict(self.inst.self_env))]
 
     def _seq(self, e: ast.expr) -> list[ChildSpec]:
-        return self.tb.expand_module_seq(e, dict(self.env), self.mod, self.inst, self.list_vars)
+        specs = self.tb.expand_module_seq(e, dict(self.env), self.mod, self.inst, self.list_vars)
+        return [sp if sp.self_env is not None else replace(sp, self_env=dict(self.inst.self_env)) for sp in specs]
 
     def assign(self, target: ast.expr, value: ast.expr) -> None:
         if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
@@ -580,10 +620,19 @@ class _InitExec:
                 self.list_vars[target.id] = []
                 self.env[target.id] = V([], "literal")
                 return
+            if (isinstance(value, ast.Dict) and not value.keys) or (
+                    isinstance(value, ast.Call) and not value.args and not value.keywords
+                    and (self.tb.index.qualname(self.mod, value.func) or "").rsplit(".", 1)[-1] in ("OrderedDict", "dict")):
+                self.list_vars[target.id] = []  # layers = OrderedDict(); layers[f"block_{i}"] = Block(...)
+                return
             if isinstance(value, ast.Call) and _spec_is_module(self.tb, ChildSpec(value, {}), self.mod):
                 lm = getattr(self.tb, "_local_modules", {})
                 lm[target.id] = (value, dict(self.env))
                 self.tb._local_modules = lm  # type: ignore[attr-defined]
+                # passed on as an argument (block(..., downsample)) it is built where it gets assigned
+                self.env[target.id] = V(ModuleExpr(value, dict(self.env), dict(self.inst.self_env), self.mod),
+                                        "expression", None, ast.unparse(value))
+                return
             self.env[target.id] = self.ev.eval(value)
             return
         if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
@@ -619,7 +668,42 @@ class _InitExec:
                 return V(same if isinstance(test.ops[0], ast.Eq) else not same, "expression")
         return self.ev.eval(test)
 
+    def _inline_method(self, attr: str, call: ast.Call, at: ast.AST) -> bool:
+        """``self.layer1 = self._make_layer(block, 64, 2)``: run the helper's body (loops, list appends,
+        ``self.inplanes = ...`` updates) on this module, then declare what it returns."""
+        f = call.func
+        if not (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "self"
+                and self.inst.cls is not None and getattr(self.tb, "_inline_depth", 0) < 4):
+            return False
+        found = self.tb.index.mro_method(self.inst.cls, f.attr)
+        if found is None:
+            return False
+        owner, fdef = found
+        rets = [i for i, st in enumerate(fdef.body) if isinstance(st, ast.Return)]
+        if len(rets) != 1 or fdef.body[rets[0]].value is None:
+            return False
+        env = _bind_function(self.ev, fdef, ast.Call(func=f, args=[ast.Name(id="self"), *call.args],
+                                                    keywords=call.keywords), Evaluator(self.tb.index, owner.module, {}, self.tb.configs))
+        env.pop("self", None)
+        sub = _InitExec(self.tb, self.inst, owner.module, env)
+        self.tb._inline_depth = getattr(self.tb, "_inline_depth", 0) + 1  # type: ignore[attr-defined]
+        try:
+            sub.run(fdef.body[:rets[0]])
+            sub.declare(attr, fdef.body[rets[0]].value, at)  # type: ignore[arg-type]
+        finally:
+            self.tb._inline_depth -= 1  # type: ignore[attr-defined]
+        return True
+
     def declare(self, attr: str, value: ast.expr, at: ast.AST) -> None:
+        if isinstance(value, ast.Call) and self._inline_method(attr, value, at):
+            return
+        if isinstance(value, ast.Name):  # self.downsample = downsample (a module built by the caller)
+            mv = self.ev.eval(value).value
+            if isinstance(mv, ModuleExpr):
+                child = self.tb.make_child(self.inst, attr, mv.expr, mv.env, mv.mod, 1, mv.self_env)
+                if child is not None:
+                    self.inst.children[attr] = child
+                    return
         loc = SourceLoc(file=self.mod.rel, line=at.lineno, col=at.col_offset)
         if isinstance(value, ast.IfExp):  # `nn.Parameter(...) if self.dim == 7168 else None`, test known
             test = self.ev.eval(value.test)
@@ -835,8 +919,15 @@ def _weight_numel(ex: _InitExec, call: ast.Call) -> int | None:
     return n
 
 
+_INPLACE_INIT = {"normal_", "uniform_", "zero_", "fill_", "trunc_normal_", "copy_", "float", "half", "bfloat16",
+                 "to", "contiguous", "clone", "detach"}
+
+
 def _tensor_numel(ex: _InitExec, e: ast.expr | None) -> int | None:
     """numel of torch.zeros/ones/randn/empty/rand(*shape) style constructors."""
+    while (isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)  # torch.empty(...).normal_(std=.02)
+           and e.func.attr in _INPLACE_INIT and isinstance(e.func.value, ast.Call)):
+        e = e.func.value
     if not isinstance(e, ast.Call):
         return None
     q = ex.tb.index.qualname(ex.mod, e.func) or ""
